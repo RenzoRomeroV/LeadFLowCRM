@@ -7,12 +7,15 @@ import {
   toNetworkError,
   type ProviderArgs,
 } from './shared'
+import { getT } from '@/lib/i18n/translate'
+
+const t = getT('LibErrors')
 
 const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages'
 const ANTHROPIC_VERSION = '2023-06-01'
 
 interface AnthropicResponse {
-  content?: { type?: string; text?: string }[]
+  content?: { type?: string; text?: string; name?: string; input?: Record<string, unknown> }[]
   usage?: { input_tokens?: number; output_tokens?: number }
 }
 
@@ -40,7 +43,7 @@ function normalizeForAnthropic(messages: ChatMessage[]): ChatMessage[] {
  * in `generateReply`).
  */
 export async function generateAnthropic(args: ProviderArgs): Promise<ProviderResult> {
-  const { apiKey, model, systemPrompt, messages, timeoutMs } = args
+  const { apiKey, model, systemPrompt, messages, timeoutMs, tools, maxTokens } = args
 
   let res: Response
   try {
@@ -54,8 +57,17 @@ export async function generateAnthropic(args: ProviderArgs): Promise<ProviderRes
       body: JSON.stringify({
         model,
         system: systemPrompt,
-        max_tokens: MAX_OUTPUT_TOKENS,
+        max_tokens: maxTokens ?? MAX_OUTPUT_TOKENS,
         messages: normalizeForAnthropic(messages),
+        ...(tools && tools.length > 0
+          ? {
+              tools: tools.map((tool) => ({
+                name: tool.name,
+                description: tool.description,
+                input_schema: tool.parameters,
+              })),
+            }
+          : {}),
       }),
       signal: AbortSignal.timeout(timeoutMs),
     })
@@ -68,20 +80,32 @@ export async function generateAnthropic(args: ProviderArgs): Promise<ProviderRes
   }
 
   const data = (await res.json().catch(() => null)) as AnthropicResponse | null
+  const usage = normalizeUsage({
+    prompt: data?.usage?.input_tokens,
+    completion: data?.usage?.output_tokens,
+  })
+
+  // Checked before the text-block extraction below — a tool_use turn's
+  // `content` array has no text block at all, which must not be
+  // mistaken for an empty-response failure.
+  const toolUseBlock = data?.content?.find((b) => b.type === 'tool_use' && typeof b.name === 'string')
+  if (toolUseBlock?.name) {
+    return {
+      text: '',
+      usage,
+      toolCall: { name: toolUseBlock.name, arguments: toolUseBlock.input ?? {} },
+    }
+  }
+
   const text = data?.content
     ?.filter((b) => b.type === 'text' && typeof b.text === 'string')
     .map((b) => b.text)
     .join('')
     .trim()
   if (!text) {
-    throw new AiError('Anthropic returned an empty response.', {
+    throw new AiError(t('ai.emptyResponse', { provider: 'Anthropic' }), {
       code: 'empty_response',
     })
   }
-  // Anthropic reports input/output but no total — normalizeUsage sums.
-  const usage = normalizeUsage({
-    prompt: data?.usage?.input_tokens,
-    completion: data?.usage?.output_tokens,
-  })
-  return { text, usage }
+  return { text, usage, toolCall: null }
 }

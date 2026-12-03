@@ -3,7 +3,9 @@
 import { Suspense, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { createClient } from "@/lib/supabase/client";
+import { supabaseAuthErrorKey } from "@/lib/auth/translate-error";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -31,9 +33,11 @@ function SignupPageInner() {
   // When the user lands here from `/join/<token>` we carry the
   // invite token in the query so it survives the signup → email
   // verification → redirect round-trip. `emailRedirectTo` below
-  // points back at /join/<token> so the user lands on the redeem
-  // step after verifying instead of being dropped on /dashboard.
+  // sends the verified user to /join/<token> so they land on the
+  // redeem step instead of being dropped on /dashboard.
   const inviteToken = searchParams.get("invite");
+  const t = useTranslations("SignupPage");
+  const tAuthErrors = useTranslations("LibErrors.supabaseAuth");
 
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
@@ -49,24 +53,31 @@ function SignupPageInner() {
     setError(null);
 
     if (password !== confirmPassword) {
-      setError("Passwords do not match");
+      setError(t("passwordsMismatch"));
       return;
     }
 
     if (password.length < 6) {
-      setError("Password must be at least 6 characters");
+      setError(t("passwordTooShort"));
       return;
     }
 
     setLoading(true);
 
-    // If we have an invite token, point Supabase's verification
-    // email back at the join page so the user can accept after
-    // verifying. Without a token, Supabase uses its default
-    // redirect (the app root).
-    const emailRedirectTo = inviteToken
-      ? `${window.location.origin}/join/${encodeURIComponent(inviteToken)}`
-      : undefined;
+    // Always name our own origin as the place the confirmation link
+    // returns to. Previously this was left unset unless an invite was
+    // involved, so Supabase fell back to its Site URL — which on a
+    // freshly-created or self-hosted project is `http://localhost:3000`
+    // (issue #595) — and even when the Site URL was right the link
+    // landed on `/` with an unexchanged `?code=`, so the user had to
+    // sign in again after verifying. /auth/callback exchanges the link
+    // for a session and forwards to `next` (issue #592). Supabase still
+    // has to allow this origin under Authentication → URL Configuration
+    // → Redirect URLs; see docs/auth-emails.md.
+    const next = inviteToken
+      ? `/join/${encodeURIComponent(inviteToken)}`
+      : "/dashboard";
+    const emailRedirectTo = `${window.location.origin}/auth/callback?next=${encodeURIComponent(next)}`;
 
     const { error } = await supabase.auth.signUp({
       email,
@@ -75,12 +86,13 @@ function SignupPageInner() {
         data: {
           full_name: fullName,
         },
-        ...(emailRedirectTo ? { emailRedirectTo } : {}),
+        emailRedirectTo,
       },
     });
 
     if (error) {
-      setError(error.message);
+      const key = supabaseAuthErrorKey(error.message);
+      setError(key ? tAuthErrors(key) : error.message);
       setLoading(false);
       return;
     }
@@ -91,19 +103,22 @@ function SignupPageInner() {
 
   if (success) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-background px-4">
-        <Card className="w-full max-w-md border-border bg-card">
+      <div className="w-full">
+        <Card className="w-full overflow-visible bg-transparent py-0 shadow-none ring-0 [&_[data-slot=card-content]]:px-0 [&_[data-slot=card-header]]:px-0">
           <CardHeader className="items-center text-center">
             <div className="mb-2 flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10">
               <CheckCircle className="h-6 w-6 text-primary" />
             </div>
             <CardTitle className="text-xl text-foreground">
-              Check your email
+              {t("checkEmailTitle")}
             </CardTitle>
             <CardDescription className="text-muted-foreground">
-              We&apos;ve sent a confirmation link to{" "}
-              <span className="text-foreground">{email}</span>. Please check your
-              inbox and click the link to verify your account.
+              {t.rich("checkEmailDesc", {
+                email,
+                strong: (chunks) => (
+                  <span className="text-foreground">{chunks}</span>
+                ),
+              })}
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -118,7 +133,7 @@ function SignupPageInner() {
                 variant="outline"
                 className="w-full border-border text-muted-foreground hover:bg-muted hover:text-foreground"
               >
-                Back to sign in
+                {t("backToSignIn")}
               </Button>
             </Link>
           </CardContent>
@@ -128,43 +143,39 @@ function SignupPageInner() {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background px-4">
-      <Card className="w-full max-w-md border-border bg-card">
+    <div className="w-full">
+      <Card className="w-full overflow-visible bg-transparent py-0 shadow-none ring-0 [&_[data-slot=card-content]]:px-0 [&_[data-slot=card-header]]:px-0">
         <CardHeader className="items-center text-center">
-          {inviteToken ? (
-            <div className="mb-2 flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10">
+          <div className="mb-2 flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10">
+            {inviteToken ? (
               <UsersRound className="h-6 w-6 text-primary" />
-            </div>
-          ) : (
-            <div className="mb-4 flex items-center justify-center">
-              <img src="/images/logoSolmit2.png" alt="Logo" className="h-10 object-contain" />
-            </div>
-          )}
+            ) : (
+              <MessageSquare className="h-6 w-6 text-primary" />
+            )}
+          </div>
           <CardTitle className="text-xl text-foreground">
-            {inviteToken ? "Create account & join" : "Crear una cuenta"}
+            {inviteToken ? t("titleJoin") : t("title")}
           </CardTitle>
           <CardDescription className="text-muted-foreground">
-            {inviteToken
-              ? "Verify your email, then accept the invitation to join your team."
-              : "Comienza a usar LeadFlow"}
+            {inviteToken ? t("descJoin") : t("desc")}
           </CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={handleSignup} className="flex flex-col gap-4">
             {error && (
-              <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-400">
+              <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-700">
                 {error}
               </div>
             )}
 
             <div className="flex flex-col gap-2">
               <Label htmlFor="fullName" className="text-muted-foreground">
-                Nombre Completo
+                {t("fullNameLabel")}
               </Label>
               <Input
                 id="fullName"
                 type="text"
-                placeholder="John Doe"
+                placeholder={t("fullNamePlaceholder")}
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
                 required
@@ -174,12 +185,12 @@ function SignupPageInner() {
 
             <div className="flex flex-col gap-2">
               <Label htmlFor="email" className="text-muted-foreground">
-                Email
+                {t("emailLabel")}
               </Label>
               <Input
                 id="email"
                 type="email"
-                placeholder="you@example.com"
+                placeholder={t("emailPlaceholder")}
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
@@ -189,12 +200,12 @@ function SignupPageInner() {
 
             <div className="flex flex-col gap-2">
               <Label htmlFor="password" className="text-muted-foreground">
-                Password
+                {t("passwordLabel")}
               </Label>
               <Input
                 id="password"
                 type="password"
-                placeholder="At least 6 characters"
+                placeholder={t("passwordPlaceholder")}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
@@ -204,12 +215,12 @@ function SignupPageInner() {
 
             <div className="flex flex-col gap-2">
               <Label htmlFor="confirmPassword" className="text-muted-foreground">
-                Confirmar password
+                {t("confirmPasswordLabel")}
               </Label>
               <Input
                 id="confirmPassword"
                 type="password"
-                placeholder="Repeat your password"
+                placeholder={t("confirmPasswordPlaceholder")}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 required
@@ -222,12 +233,12 @@ function SignupPageInner() {
               disabled={loading}
               className="mt-2 h-10 w-full bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
             >
-              {loading ? "Creando cuenta..." : "Crear una cuenta"}
+              {loading ? t("creating") : t("submit")}
             </Button>
           </form>
 
           <p className="mt-6 text-center text-sm text-muted-foreground">
-            ¿Ya tienes una cuenta?{" "}
+            {t("haveAccount")}{" "}
             <Link
               href={
                 inviteToken
@@ -236,7 +247,7 @@ function SignupPageInner() {
               }
               className="text-primary hover:text-primary/80"
             >
-              Inicia sesión
+              {t("signIn")}
             </Link>
           </p>
         </CardContent>

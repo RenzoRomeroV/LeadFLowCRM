@@ -2,6 +2,10 @@ import { NextResponse } from 'next/server'
 import { getCurrentAccount, requireRole, toErrorResponse } from '@/lib/auth/account'
 import { supabaseAdmin } from '@/lib/automations/admin-client'
 import { validateInteractivePayload } from '@/lib/whatsapp/interactive'
+import { getT } from '@/lib/i18n/translate'
+import { parseQuickReplyMedia } from '@/lib/quick-replies/media'
+
+const t = getT('Api')
 
 // Quick replies — reusable snippets (plain text or a saved interactive
 // message) shared across the account. GET lists; POST creates. Mirrors
@@ -32,16 +36,17 @@ export async function POST(request: Request) {
   }
 
   const body = await request.json().catch(() => null)
-  if (!body) return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 })
+  if (!body) return NextResponse.json({ error: t('common.invalidJson') }, { status: 400 })
 
   const title = typeof body.title === 'string' ? body.title.trim() : ''
   const kind = body.kind === 'interactive' ? 'interactive' : 'text'
   if (!title) {
-    return NextResponse.json({ error: 'title is required' }, { status: 400 })
+    return NextResponse.json({ error: t('quickReplies.titleRequired') }, { status: 400 })
   }
 
   let content_text: string | null = null
   let interactive_payload: unknown = null
+  let media_url: string | null = null
 
   if (kind === 'interactive') {
     const result = validateInteractivePayload(body.interactive_payload)
@@ -50,14 +55,21 @@ export async function POST(request: Request) {
     }
     interactive_payload = body.interactive_payload
   } else {
+    const media = parseQuickReplyMedia(body.media_url, {
+      accountId: ctx.accountId,
+      storageBase: process.env.NEXT_PUBLIC_SUPABASE_URL ?? '',
+    })
+    if (!media.ok) return NextResponse.json({ error: media.error }, { status: 400 })
+    media_url = media.media_url
     const text = typeof body.content_text === 'string' ? body.content_text : ''
-    if (!text.trim()) {
+    // An image alone is a valid quick reply; otherwise text is required.
+    if (!text.trim() && !media_url) {
       return NextResponse.json(
-        { error: 'content_text is required for text quick replies' },
+        { error: t('quickReplies.contentTextRequired') },
         { status: 400 },
       )
     }
-    content_text = text
+    content_text = text.trim() ? text : null
   }
 
   const { data, error } = await supabaseAdmin()
@@ -69,6 +81,7 @@ export async function POST(request: Request) {
       kind,
       content_text,
       interactive_payload,
+      media_url,
     })
     .select()
     .single()

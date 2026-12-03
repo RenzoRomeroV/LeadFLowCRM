@@ -21,6 +21,9 @@
  */
 
 import { NextResponse } from 'next/server';
+import { getT } from '@/lib/i18n/translate';
+
+const t = getT('LibErrors');
 
 export interface RateLimitOptions {
   /** Max requests allowed in `windowMs`. */
@@ -93,11 +96,26 @@ export function checkRateLimit(
  * Standard 429 response with the headers clients expect (RFC 6585 +
  * draft-ietf-httpapi-ratelimit-headers). Callers just `return` this.
  */
+export function getClientIp(request: Request): string {
+  const realIp = request.headers.get('x-real-ip')?.trim();
+  if (realIp) return realIp;
+  const forwardedFor = request.headers.get('x-forwarded-for');
+  if (forwardedFor) {
+    const hops = forwardedFor
+      .split(',')
+      .map((hop) => hop.trim())
+      .filter(Boolean);
+    const proxyAppended = hops[hops.length - 1];
+    if (proxyAppended) return proxyAppended;
+  }
+  return 'unknown';
+}
+
 export function rateLimitResponse(result: RateLimitResult): NextResponse {
   const retryAfterSec = Math.max(1, Math.ceil((result.reset - Date.now()) / 1000));
   return NextResponse.json(
     {
-      error: 'Rate limit exceeded',
+      error: t('rateLimitExceeded'),
       retry_after_seconds: retryAfterSec,
     },
     {
@@ -117,10 +135,16 @@ export const RATE_LIMITS = {
   /** Individual message send. 60/min per user = one per second
    *  sustained, comfortable for a live human typing. */
   send: { limit: 60, windowMs: 60_000 },
-  /** Broadcast dispatch. 5/min per user — even a 1 000-recipient
-   *  broadcast is one call; this caps the rate at which a single user
-   *  can launch campaigns, not the messages inside one. */
-  broadcast: { limit: 5, windowMs: 60_000 },
+  /** Broadcast dispatch. NOT one call per campaign: the wizard fans a
+   *  campaign out over `/api/whatsapp/broadcast` in batches of 10
+   *  recipients, roughly one call every 1–2 s, so a 1 000-recipient
+   *  send is ~100 calls over several minutes. This bucket was 5/min on
+   *  the assumption of one call per campaign, which meant everything
+   *  past the first ~50 recipients came back 429 and was recorded as a
+   *  failed recipient (issue #472). 60/min per user carries the wizard's
+   *  pacing with headroom while still bounding a script in a loop;
+   *  Meta's own per-number limits remain the real throughput ceiling. */
+  broadcast: { limit: 60, windowMs: 60_000 },
   /** Reaction add/swap/remove. More permissive than send — users
    *  fidget with reactions and a single "swap" is actually two calls
    *  (remove + add) under the hood. */
@@ -167,6 +191,47 @@ export const RATE_LIMITS = {
    *  capping a stampede; excess inbounds simply don't get an auto-reply
    *  (they still land in the inbox for a human). */
   aiAutoReplyAccount: { limit: 30, windowMs: 60_000 },
+  /** Publicidad AI generation (caption / image / video storyboard), per
+   *  user. Lower than `aiDraft` — image calls are the costliest single
+   *  request in the app (a full image-generation API call), so this
+   *  bounds a double-click or a stuck retry loop more tightly. */
+  aiAdGenerate: { limit: 10, windowMs: 60_000 },
+  /** Same, per account — caps the whole team's draws on the shared BYO
+   *  key, same reasoning as `aiDraftAccount`. */
+  aiAdGenerateAccount: { limit: 20, windowMs: 60_000 },
+  /** Publicidad "Publicar ahora" (real Facebook/Instagram publish), per
+   *  user. Lower than generic admin actions — a real post goes out on
+   *  the business's live page, so this bounds a double-click/retry
+   *  loop more tightly than it needs to bound legitimate use. */
+  socialPublish: { limit: 10, windowMs: 60_000 },
+  /** Publicidad performance view (Graph API Insights), per user. A
+   *  read-only call, but still worth bounding against a stuck polling
+   *  UI hammering Meta's API. */
+  socialInsights: { limit: 30, windowMs: 60_000 },
+  /** Appointment create/reschedule/cancel, per user. Each one calls the
+   *  Google Calendar API, so this bounds spend/abuse the same way
+   *  socialPublish does for Facebook/Instagram publishing. */
+  appointmentWrite: { limit: 30, windowMs: 60_000 },
+  whatsappAdmin: { limit: 30, windowMs: 60_000 },
+  whatsappHealth: { limit: 30, windowMs: 60_000 },
+  whatsappMedia: { limit: 240, windowMs: 60_000 },
+  automationTrigger: { limit: 30, windowMs: 60_000 },
+  /** Public, unauthenticated Leads Web capture (RQ2026-1004), keyed by
+   *  IP. Anonymous + no session to tie abuse to, so this is the only
+   *  backstop against a scripted flood from one landing page. */
+  leadsWebCapture: { limit: 20, windowMs: 60_000 },
+  /** Public Leads Web whatsapp-number lookup — read-only, cheap, but
+   *  still IP-keyed since it's unauthenticated. */
+  leadsWebPublicRead: { limit: 60, windowMs: 60_000 },
+  /** Site-visit beacons (Tracking Solmit etapa 2), keyed by the IP the
+   *  server sees. Behind the production proxies that is usually ONE
+   *  private address for every visitor, so this is only a flood
+   *  backstop for the whole site, sized well above real traffic. */
+  siteEventsIp: { limit: 1200, windowMs: 60_000 },
+  /** Same, per browser `visitor_id`: a visible tab sends a heartbeat
+   *  every 15 s plus one beacon per click/page change — 120/min is far
+   *  above a real person and bounds a scripted loop. */
+  siteEventsVisitor: { limit: 120, windowMs: 60_000 },
 } as const;
 
 /** Test-only helper. Clears the in-memory state so unit tests don't

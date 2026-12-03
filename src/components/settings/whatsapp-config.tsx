@@ -13,6 +13,7 @@ import {
   Zap,
   AlertTriangle,
   RotateCcw,
+  ChevronDown,
 } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { useAuth } from '@/hooks/use-auth';
@@ -22,7 +23,12 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Switch } from '@/components/ui/switch';
+import { Badge } from '@/components/ui/badge';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { SettingsPanelHead } from './settings-panel-head';
+import { ConnectWhatsAppButton, QUICK_CONNECT_AVAILABLE } from './connect-whatsapp-button';
+import { defaultConnectMode, type ConnectMode } from './connect-mode';
 import {
   Accordion,
   AccordionItem,
@@ -36,6 +42,29 @@ const MASKED_TOKEN = '••••••••••••••••';
 type ConnectionStatus = 'connected' | 'disconnected' | 'unknown';
 type ResetReason = 'token_corrupted' | 'meta_api_error' | null;
 
+// Meta ids are decimal digit strings — mirrors the server-side check in
+// POST /api/whatsapp/config so the obvious paste mistakes get a named
+// field before a round-trip.
+const META_ID_RE = /^\d+$/;
+
+// `meta` object the config route attaches to every failed Meta call
+// (issue #505): what a user quotes to Meta support.
+type MetaErrorMeta = {
+  code: number | null;
+  subcode: number | null;
+  fbtrace_id: string | null;
+  step: string;
+  field?: string | null;
+  message?: string | null;
+};
+type MetaFailure = { message: string; meta: MetaErrorMeta | null };
+type WabaSubscription = {
+  checked: boolean;
+  subscribed: boolean | null;
+  app_id_match: boolean | null;
+  error?: string;
+};
+
 export function WhatsAppConfig() {
   const t = useTranslations('Settings.whatsapp');
   const supabase = createClient();
@@ -44,17 +73,31 @@ export function WhatsAppConfig() {
   // context and key every read off it — so a teammate who just
   // joined an account sees the inviter's saved config without
   // having to re-enter anything.
-  const { user, accountId, loading: authLoading, profileLoading } = useAuth();
+  const {
+    user,
+    accountId,
+    loading: authLoading,
+    profileLoading,
+    canEditSettings,
+  } = useAuth();
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [showToken, setShowToken] = useState(false);
+  // The manual credentials form is collapsed by default: most accounts
+  // connect with Quick connect and never need to see raw ids/tokens.
+  const [credentialsOpen, setCredentialsOpen] = useState(false);
   const [config, setConfig] = useState<WhatsAppConfigType | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('unknown');
   const [resetReason, setResetReason] = useState<ResetReason>(null);
   const [statusMessage, setStatusMessage] = useState<string>('');
+  // Structured details of the last failed Meta call (health check or
+  // save) — rendered as small muted text under the actionable message.
+  const [statusMeta, setStatusMeta] = useState<MetaErrorMeta | null>(null);
+  const [saveFailure, setSaveFailure] = useState<MetaFailure | null>(null);
+  const [wabaSubscription, setWabaSubscription] = useState<WabaSubscription | null>(null);
   // Guards against re-hydrating the form when the load effect below
   // re-runs for reasons unrelated to actually switching accounts —
   // e.g. Supabase's onAuthStateChange fires a token refresh (new
@@ -69,6 +112,27 @@ export function WhatsAppConfig() {
   const [verifyToken, setVerifyToken] = useState('');
   const [pin, setPin] = useState('');
   const [tokenEdited, setTokenEdited] = useState(false);
+  const [verifyEdited, setVerifyEdited] = useState(false);
+
+  // Inbound-media mirror (issue #466). Unlike everything else on this
+  // page it is NOT part of handleSave: that path insists on re-entering
+  // the access token so it can re-verify with Meta, which is a silly
+  // toll to pay for flipping a boolean. The switch writes straight to
+  // the row instead — RLS (migration 017) restricts whatsapp_config
+  // UPDATE to admins, hence the canEditSettings gate below; without it
+  // a viewer's toggle would match zero rows and appear to work.
+  const [mirrorMedia, setMirrorMedia] = useState(true);
+  const [savingMirror, setSavingMirror] = useState(false);
+
+  // "Quick" (Embedded Signup) vs "manual" (the credentials form). Null
+  // until the first config load decides the default; from then on only
+  // the user changes it — saving or reloading never resets it.
+  const [connectMode, setConnectMode] = useState<ConnectMode | null>(null);
+  // A quick-connect flow is mid-way (popup open, choosing a number, PIN):
+  // keep its panel mounted if the user switches to the manual tab, so the
+  // flow's state isn't lost. Idle → unmounted as usual (no SDK preload on
+  // the manual tab).
+  const [quickFlowActive, setQuickFlowActive] = useState(false);
 
   // True once /register has succeeded on Meta's side (timestamp set
   // in the row). When false, the saved config is metadata-only and
@@ -94,8 +158,11 @@ export function WhatsAppConfig() {
       ? `${window.location.origin}/api/whatsapp/webhook`
       : '';
 
-  const fetchConfig = useCallback(async (acctId: string) => {
-    setLoading(true);
+  // `silent` keeps the panel mounted while reloading (no full-page
+  // spinner). The quick-connect button uses it so its own state (e.g.
+  // the PIN step) survives the reload that refreshes the status cards.
+  const fetchConfig = useCallback(async (acctId: string, opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setLoading(true);
     try {
       // Load form values from Supabase (shows what's in DB).
       // Switched from `user_id` (which would only match the row's
@@ -118,9 +185,16 @@ export function WhatsAppConfig() {
         setPhoneNumberId(data.phone_number_id || '');
         setWabaId(data.waba_id || '');
         setAccessToken(MASKED_TOKEN);
-        setVerifyToken('');
+        // Same treatment as the access token: the row carries the encrypted
+        // value, which is enough to know one exists. Show a mask instead of
+        // an empty box so nobody concludes the token was never saved.
+        setVerifyToken(data.verify_token ? MASKED_TOKEN : '');
+        setVerifyEdited(false);
         setPin('');
         setTokenEdited(false);
+        // Undefined on a row read before migration 039 — treat that as
+        // on, matching the webhook's own default.
+        setMirrorMedia(data.mirror_inbound_media !== false);
       } else {
         setConfig(null);
         setPhoneNumberId('');
@@ -129,9 +203,17 @@ export function WhatsAppConfig() {
         setVerifyToken('');
         setPin('');
         setTokenEdited(false);
+        setVerifyEdited(false);
+        setMirrorMedia(true);
       }
       // Clear any stale probe result when reloading the row.
       setRegistrationProbe(null);
+      // First load only: an account with a config opens on manual.
+      setConnectMode(
+        (prev) =>
+          prev ??
+          defaultConnectMode({ hasConfig: Boolean(data), quickAvailable: QUICK_CONNECT_AVAILABLE }),
+      );
 
       // Then verify health via the API (decrypts token + pings Meta)
       if (data) {
@@ -143,10 +225,14 @@ export function WhatsAppConfig() {
             setConnectionStatus('connected');
             setResetReason(null);
             setStatusMessage('');
+            setStatusMeta(null);
+            setWabaSubscription(payload.waba_subscription ?? null);
           } else {
             setConnectionStatus('disconnected');
             setResetReason(payload.needs_reset ? 'token_corrupted' : payload.reason === 'meta_api_error' ? 'meta_api_error' : null);
             setStatusMessage(payload.message || '');
+            setStatusMeta(payload.meta ?? null);
+            setWabaSubscription(null);
           }
         } catch (err) {
           console.error('Health check failed:', err);
@@ -156,14 +242,16 @@ export function WhatsAppConfig() {
         setConnectionStatus('disconnected');
         setResetReason(null);
         setStatusMessage('');
+        setStatusMeta(null);
+        setWabaSubscription(null);
       }
     } catch (err) {
       console.error('fetchConfig error:', err);
-      toast.error('Failed to load WhatsApp configuration');
+      toast.error(t('loadFailed'));
     } finally {
       setLoading(false);
     }
-  }, [supabase]);
+  }, [supabase, t]);
 
   useEffect(() => {
     // Need both the auth session (`!authLoading`) AND the profile
@@ -182,13 +270,44 @@ export function WhatsAppConfig() {
     fetchConfig(accountId);
   }, [authLoading, profileLoading, user?.id, accountId, fetchConfig]);
 
+  async function handleToggleMirrorMedia(next: boolean) {
+    if (!config || !accountId || savingMirror) return;
+    // Optimistic — the switch should feel instant; a failure rolls it
+    // back rather than leaving the UI ahead of the row.
+    const previous = mirrorMedia;
+    setMirrorMedia(next);
+    setSavingMirror(true);
+    try {
+      const { error } = await supabase
+        .from('whatsapp_config')
+        .update({ mirror_inbound_media: next })
+        .eq('account_id', accountId);
+      if (error) throw new Error(error.message);
+      setConfig({ ...config, mirror_inbound_media: next });
+    } catch (error) {
+      console.error('Failed to update media retention setting:', error);
+      setMirrorMedia(previous);
+      toast.error(t('mirrorInboundSaveFailed'));
+    } finally {
+      setSavingMirror(false);
+    }
+  }
+
   async function handleSave() {
     if (!phoneNumberId.trim()) {
-      toast.error('Phone Number ID is required');
+      toast.error(t('phoneNumberIdRequired'));
+      return;
+    }
+    if (!META_ID_RE.test(phoneNumberId.trim())) {
+      toast.error(t('phoneNumberIdNotNumeric'));
+      return;
+    }
+    if (wabaId.trim() && !META_ID_RE.test(wabaId.trim())) {
+      toast.error(t('wabaIdNotNumeric'));
       return;
     }
     if (!config && (!accessToken.trim() || !tokenEdited)) {
-      toast.error('Access Token is required for initial setup');
+      toast.error(t('accessTokenRequired'));
       return;
     }
 
@@ -202,7 +321,14 @@ export function WhatsAppConfig() {
       const payload: Record<string, unknown> = {
         phone_number_id: phoneNumberId.trim(),
         waba_id: wabaId.trim() || null,
-        verify_token: verifyToken.trim() || null,
+        // Only sent when the user actually typed one. Left out otherwise
+        // (undefined is dropped from the JSON body) so the server keeps the
+        // stored token instead of nulling it — see resolveVerifyTokenForSave.
+        ...(verifyEdited &&
+        verifyToken.trim() &&
+        verifyToken.trim() !== MASKED_TOKEN
+          ? { verify_token: verifyToken.trim() }
+          : {}),
         // Optional — only sent when the user filled it in. The server
         // requires it on first save or when changing numbers; for a
         // simple token rotation, leaving it blank skips re-register.
@@ -216,7 +342,7 @@ export function WhatsAppConfig() {
         // server. But our POST handler requires an access_token to verify
         // with Meta. If the user didn't change the token, we need to signal
         // that. Simplest: require token re-entry if they're updating.
-        toast.error('Please re-enter the Access Token to save changes');
+        toast.error(t('reenterAccessToken'));
         setSaving(false);
         return;
       }
@@ -230,10 +356,18 @@ export function WhatsAppConfig() {
       const data = await res.json();
 
       if (!res.ok) {
-        toast.error(data.error || 'Failed to save configuration');
+        // The route names the failing step and which field to check
+        // (issue #505). Keep the details on screen — a toast is too
+        // short-lived to copy a trace id out of.
+        setSaveFailure({
+          message: data.error || t('saveFailed'),
+          meta: data.meta ?? null,
+        });
+        toast.error(data.error || t('saveFailed'), { duration: 10000 });
         setSaving(false);
         return;
       }
+      setSaveFailure(null);
 
       // The route now returns a structured outcome:
       //   * registered=true   → number is live, events will flow
@@ -242,8 +376,12 @@ export function WhatsAppConfig() {
       //                         and a retry path. registration_error
       //                         is human-readable from Meta.
       if (data.registered === false && data.registration_error) {
+        setSaveFailure({
+          message: t('savedButRegistrationFailed', { error: data.registration_error }),
+          meta: data.meta ?? null,
+        });
         toast.error(
-          `Saved, but Meta couldn't register the number: ${data.registration_error}`,
+          t('savedButRegistrationFailed', { error: data.registration_error }),
           { duration: 12000 },
         );
       } else if (data.registration_skipped) {
@@ -252,15 +390,15 @@ export function WhatsAppConfig() {
         // Don't claim the number is "Live" — point at the
         // Registration status banner instead.
         toast.success(
-          'Credentials saved and verified. Inbound registration was skipped (no PIN) — see Registration status below.',
+          t('savedRegistrationSkipped'),
           { duration: 10000 },
         );
         setPin('');
       } else {
         toast.success(
           data.phone_info?.verified_name
-            ? `Live — ${data.phone_info.verified_name} can now receive events.`
-            : 'WhatsApp connected. Events will start flowing within a minute.',
+            ? t('liveWithName', { name: data.phone_info.verified_name })
+            : t('connectedGeneric'),
         );
         // Clear the PIN so subsequent saves don't accidentally
         // re-register (which would void the active subscription if
@@ -271,7 +409,7 @@ export function WhatsAppConfig() {
       if (accountId) await fetchConfig(accountId);
     } catch (err) {
       console.error('Save error:', err);
-      toast.error('Failed to save configuration');
+      toast.error(t('saveFailed'));
     } finally {
       setSaving(false);
     }
@@ -287,21 +425,25 @@ export function WhatsAppConfig() {
         setConnectionStatus('connected');
         setResetReason(null);
         setStatusMessage('');
+        setStatusMeta(null);
+        setWabaSubscription(payload.waba_subscription ?? null);
         toast.success(
           payload.phone_info?.verified_name
-            ? `Connected to ${payload.phone_info.verified_name}`
-            : 'API connection successful'
+            ? t('connectedTo', { name: payload.phone_info.verified_name })
+            : t('apiConnectionOk')
         );
       } else {
         setConnectionStatus('disconnected');
         setResetReason(payload.needs_reset ? 'token_corrupted' : payload.reason === 'meta_api_error' ? 'meta_api_error' : null);
         setStatusMessage(payload.message || '');
-        toast.error(payload.message || 'API connection failed');
+        setStatusMeta(payload.meta ?? null);
+        setWabaSubscription(null);
+        toast.error(payload.message || t('apiConnectionFailed'), { duration: 10000 });
       }
     } catch (err) {
       console.error('Test connection error:', err);
       setConnectionStatus('disconnected');
-      toast.error('Connection test failed. Check network and try again.');
+      toast.error(t('connectionTestFailed'));
     } finally {
       setTesting(false);
     }
@@ -317,24 +459,24 @@ export function WhatsAppConfig() {
       const data = (await res.json()) as RegistrationProbe;
       setRegistrationProbe(data);
       if (data.live) {
-        toast.success('Number is fully wired — Meta is delivering events.');
+        toast.success(t('fullyWired'));
       } else {
         toast.error(
-          'Number is not fully registered. See the checks below for which step failed.',
+          t('notFullyRegistered'),
           { duration: 8000 },
         );
       }
       if (accountId) await fetchConfig(accountId);
     } catch (err) {
       console.error('verify-registration failed:', err);
-      toast.error('Could not reach the verification endpoint.');
+      toast.error(t('verifyEndpointUnreachable'));
     } finally {
       setVerifyingRegistration(false);
     }
   }
 
   async function handleReset() {
-    if (!confirm('This will delete the current WhatsApp config so you can re-enter it. Continue?')) {
+    if (!confirm(t('resetConfirm'))) {
       return;
     }
 
@@ -344,23 +486,27 @@ export function WhatsAppConfig() {
       const data = await res.json();
 
       if (!res.ok) {
-        toast.error(data.error || 'Failed to reset configuration');
+        toast.error(data.error || t('resetFailed'));
         return;
       }
 
-      toast.success('Configuration cleared. You can now re-enter your credentials.');
+      toast.success(t('resetDone'));
       setConfig(null);
       setPhoneNumberId('');
       setWabaId('');
       setAccessToken('');
       setVerifyToken('');
       setTokenEdited(false);
+      setVerifyEdited(false);
       setConnectionStatus('disconnected');
       setResetReason(null);
       setStatusMessage('');
+      setStatusMeta(null);
+      setSaveFailure(null);
+      setWabaSubscription(null);
     } catch (err) {
       console.error('Reset error:', err);
-      toast.error('Failed to reset configuration');
+      toast.error(t('resetFailed'));
     } finally {
       setResetting(false);
     }
@@ -368,7 +514,14 @@ export function WhatsAppConfig() {
 
   function handleCopyWebhookUrl() {
     navigator.clipboard.writeText(webhookUrl);
-    toast.success('Webhook URL copied to clipboard');
+    toast.success(t('webhookCopied'));
+  }
+
+  // Quick connect saved a connection: same reload as after a manual save,
+  // so the status cards refresh on their own.
+  function handleQuickConnected() {
+    setSaveFailure(null);
+    if (accountId) void fetchConfig(accountId, { silent: true });
   }
 
   if (loading) {
@@ -386,6 +539,45 @@ export function WhatsAppConfig() {
   }
 
   const showResetBanner = resetReason === 'token_corrupted';
+  // Without the NEXT_PUBLIC_* Embedded Signup variables there are no tabs
+  // and the screen is exactly the manual one.
+  const effectiveConnectMode: ConnectMode = QUICK_CONNECT_AVAILABLE
+    ? (connectMode ?? 'manual')
+    : 'manual';
+  const showManual = effectiveConnectMode === 'manual';
+
+  // Step + code + trace id in small muted text, so a user can quote
+  // them to Meta support (issue #505). The step names are wire values
+  // from the route, shown verbatim.
+  const renderMetaDetails = (meta: MetaErrorMeta) => (
+    <div className="mt-2 space-y-0.5 text-[11px] leading-relaxed text-muted-foreground break-all">
+      <p>
+        {t('metaErrorStep')}: <code>{meta.step}</code>
+        {meta.code !== null && meta.code !== undefined && (
+          <>
+            {' · '}
+            {t('metaErrorCode')}:{' '}
+            <code>
+              {meta.code}
+              {meta.subcode !== null && meta.subcode !== undefined ? `/${meta.subcode}` : ''}
+            </code>
+          </>
+        )}
+        {meta.fbtrace_id && (
+          <>
+            {' · '}
+            {t('metaErrorTrace')}: <code>{meta.fbtrace_id}</code>
+          </>
+        )}
+      </p>
+      {meta.message && (
+        <p>
+          {t('metaErrorMessage')}: {meta.message}
+        </p>
+      )}
+      <p>{t('metaErrorDetailsHint')}</p>
+    </div>
+  );
 
   return (
     <section className="animate-in fade-in-50 duration-200">
@@ -403,7 +595,7 @@ export function WhatsAppConfig() {
               <AlertTriangle className="size-5 text-amber-400 mt-0.5 shrink-0" />
               <div className="flex-1">
                 <AlertTitle className="text-amber-200 mb-1">
-                  Stored token can&apos;t be decrypted
+                  {t('tokenCorrupted')}
                 </AlertTitle>
                 <AlertDescription className="text-amber-100/80 text-sm">
                   {statusMessage}
@@ -431,6 +623,22 @@ export function WhatsAppConfig() {
           </Alert>
         )}
 
+        {/* Last save failed — why, which field, and what to quote to Meta */}
+        {saveFailure && (
+          <Alert className="bg-red-950/30 border-red-700/50">
+            <div className="flex items-start gap-3">
+              <XCircle className="size-5 text-red-400 mt-0.5 shrink-0" />
+              <div className="flex-1 min-w-0">
+                <AlertTitle className="text-red-200 mb-1">{t('lastSaveFailed')}</AlertTitle>
+                <AlertDescription className="text-red-100/80 text-sm">
+                  {saveFailure.message}
+                </AlertDescription>
+                {saveFailure.meta && renderMetaDetails(saveFailure.meta)}
+              </div>
+            </div>
+          </Alert>
+        )}
+
         {/* Connection Status */}
         <Alert className="bg-card border-border">
           <div className="flex items-center gap-2">
@@ -449,6 +657,23 @@ export function WhatsAppConfig() {
               : statusMessage ||
                 t('notConnectedDesc')}
           </AlertDescription>
+          {connectionStatus === 'connected' && wabaSubscription?.checked && (
+            <p
+              className={
+                'mt-1 text-xs ' +
+                (wabaSubscription.subscribed === false
+                  ? 'text-amber-300'
+                  : 'text-muted-foreground')
+              }
+            >
+              {wabaSubscription.subscribed === false
+                ? t('wabaNotSubscribed')
+                : wabaSubscription.subscribed === true
+                  ? t('wabaSubscribed')
+                  : wabaSubscription.error}
+            </p>
+          )}
+          {connectionStatus !== 'connected' && statusMeta && renderMetaDetails(statusMeta)}
         </Alert>
 
         {/* Registration Status — the "is it actually live?" check.
@@ -514,9 +739,13 @@ export function WhatsAppConfig() {
                     &quot;{lastRegistrationError}&quot;
                   </span>
                   . {t('retryHint')}
+                  {QUICK_CONNECT_AVAILABLE && <> {t('retryQuickConnectHint')}</>}
                 </>
               ) : (
-                <>{t('noRegistrationHint')}</>
+                <>
+                  {t('noRegistrationHint')}
+                  {QUICK_CONNECT_AVAILABLE && <> {t('retryQuickConnectHint')}</>}
+                </>
               )}
             </AlertDescription>
 
@@ -554,19 +783,85 @@ export function WhatsAppConfig() {
           </Alert>
         )}
 
+        {/* How to connect: quick (Embedded Signup) or manual (the form
+            below). Only when the NEXT_PUBLIC_* variables are set. */}
+        {QUICK_CONNECT_AVAILABLE && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-foreground">{t('connectMethodTitle')}</CardTitle>
+            </CardHeader>
+            <CardContent>
+              <Tabs
+                value={effectiveConnectMode}
+                onValueChange={(value) => setConnectMode(value === 'quick' ? 'quick' : 'manual')}
+                className="gap-4"
+              >
+                <TabsList className="grid h-auto w-full grid-cols-1 items-stretch gap-1 group-data-horizontal/tabs:h-auto sm:grid-cols-2">
+                  <TabsTrigger
+                    value="quick"
+                    className="h-auto min-w-0 flex-col items-start justify-start gap-1 whitespace-normal px-3 py-2.5 text-left"
+                  >
+                    <span className="flex flex-wrap items-center gap-2">
+                      {t('connectModeQuick')}
+                      <Badge>{t('recommended')}</Badge>
+                    </span>
+                    <span className="text-xs font-normal text-muted-foreground">
+                      {t('connectModeQuickHint')}
+                    </span>
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value="manual"
+                    className="h-auto min-w-0 flex-col items-start justify-start gap-1 whitespace-normal px-3 py-2.5 text-left"
+                  >
+                    <span>{t('connectModeManual')}</span>
+                    <span className="text-xs font-normal text-muted-foreground">
+                      {t('connectModeManualHint')}
+                    </span>
+                  </TabsTrigger>
+                </TabsList>
+                <TabsContent value="quick" keepMounted={quickFlowActive}>
+                  <ConnectWhatsAppButton
+                    onConnected={handleQuickConnected}
+                    hasExistingConnection={Boolean(config)}
+                    onFlowActiveChange={setQuickFlowActive}
+                  />
+                </TabsContent>
+              </Tabs>
+            </CardContent>
+          </Card>
+        )}
+
+        {showManual && (<>
         {/* API Credentials */}
         <Card>
           <CardHeader>
-            <CardTitle className="text-foreground">{t('apiCredentialsTitle')}</CardTitle>
-            <CardDescription className="text-muted-foreground">
-              {t('apiCredentialsDesc')}
-            </CardDescription>
+            <button
+              type="button"
+              onClick={() => setCredentialsOpen((open) => !open)}
+              aria-expanded={credentialsOpen}
+              aria-controls="whatsapp-api-credentials"
+              className="flex w-full items-start justify-between gap-3 text-left"
+            >
+              <span className="min-w-0 space-y-1.5">
+                <CardTitle className="text-foreground">{t('apiCredentialsTitle')}</CardTitle>
+                <CardDescription className="text-muted-foreground">
+                  {t('apiCredentialsDesc')}
+                </CardDescription>
+              </span>
+              <ChevronDown
+                className={
+                  'mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform ' +
+                  (credentialsOpen ? 'rotate-180' : '')
+                }
+              />
+            </button>
           </CardHeader>
-          <CardContent className="space-y-4">
+          {credentialsOpen && (
+          <CardContent id="whatsapp-api-credentials" className="space-y-4">
             <div className="space-y-2">
               <Label className="text-muted-foreground">{t('phoneNumberId')}</Label>
               <Input
-                placeholder="e.g. 100234567890123"
+                placeholder={t('phoneNumberIdPlaceholder')}
                 value={phoneNumberId}
                 onChange={(e) => setPhoneNumberId(e.target.value)}
                 className="bg-muted border-border text-foreground placeholder:text-muted-foreground"
@@ -576,7 +871,7 @@ export function WhatsAppConfig() {
             <div className="space-y-2">
               <Label className="text-muted-foreground">{t('wabaId')}</Label>
               <Input
-                placeholder="e.g. 100234567890456"
+                placeholder={t('wabaIdPlaceholder')}
                 value={wabaId}
                 onChange={(e) => setWabaId(e.target.value)}
                 className="bg-muted border-border text-foreground placeholder:text-muted-foreground"
@@ -622,11 +917,22 @@ export function WhatsAppConfig() {
               <Input
                 placeholder={t('webhookVerifyTokenPlaceholder')}
                 value={verifyToken}
-                onChange={(e) => setVerifyToken(e.target.value)}
+                onChange={(e) => {
+                  setVerifyToken(e.target.value);
+                  setVerifyEdited(true);
+                }}
+                onFocus={() => {
+                  if (verifyToken === MASKED_TOKEN) {
+                    setVerifyToken('');
+                    setVerifyEdited(true);
+                  }
+                }}
                 className="bg-muted border-border text-foreground placeholder:text-muted-foreground"
               />
               <p className="text-xs text-muted-foreground">
-                {t('webhookVerifyTokenHint')}
+                {config?.verify_token && !verifyEdited
+                  ? t('webhookVerifyTokenSaved')
+                  : t('webhookVerifyTokenHint')}
               </p>
             </div>
 
@@ -651,6 +957,7 @@ export function WhatsAppConfig() {
               </p>
             </div>
           </CardContent>
+          )}
         </Card>
 
         {/* Webhook URL */}
@@ -682,9 +989,50 @@ export function WhatsAppConfig() {
             </div>
           </CardContent>
         </Card>
+        </>)}
+
+        {/* Attachment retention. Only meaningful once a number is
+            connected, since it governs what the webhook does with
+            inbound media. */}
+        {config && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-foreground">{t('mediaTitle')}</CardTitle>
+              <CardDescription className="text-muted-foreground">
+                {t('mediaDesc')}
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <div className="flex items-center justify-between gap-4 rounded-md border border-border p-3">
+                <div>
+                  <p className="text-sm font-medium text-foreground">
+                    {t('mirrorInbound')}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {t('mirrorInboundDesc')}
+                  </p>
+                  {!mirrorMedia && (
+                    <p className="mt-1 text-xs text-amber-600 dark:text-amber-500">
+                      {t('mirrorInboundOffWarning')}
+                    </p>
+                  )}
+                </div>
+                <Switch
+                  checked={mirrorMedia}
+                  onCheckedChange={handleToggleMirrorMedia}
+                  disabled={savingMirror || !canEditSettings}
+                  aria-label={t('mirrorInbound')}
+                />
+              </div>
+            </CardContent>
+          </Card>
+        )}
 
         {/* Action Buttons */}
         <div className="flex flex-wrap gap-3">
+          {/* Save belongs to the manual form; Test and Reset apply to
+              any connection, so they stay visible in both modes. */}
+          {showManual && (
           <Button
             onClick={handleSave}
             disabled={saving}
@@ -699,6 +1047,7 @@ export function WhatsAppConfig() {
               t('saveConfig')
             )}
           </Button>
+          )}
           <Button
             variant="outline"
             onClick={handleTestConnection}
@@ -742,6 +1091,69 @@ export function WhatsAppConfig() {
 
       {/* Setup Instructions Sidebar */}
       <div>
+        {!showManual && (
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-foreground text-base">{t('quickStepsTitle')}</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <ol className="space-y-3 text-sm text-muted-foreground">
+                {(['quickStep1', 'quickStep2', 'quickStep3'] as const).map((key, i) => (
+                  <li key={key} className="flex items-start gap-2">
+                    <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-xs font-bold text-primary-foreground">
+                      {i + 1}
+                    </span>
+                    <span>{t(key)}</span>
+                  </li>
+                ))}
+              </ol>
+              <p className="border-t border-border pt-4 text-xs leading-relaxed text-muted-foreground">
+                {t('quickBillingNote')}
+              </p>
+              {/* Temporary, until Meta grants Advanced Access for
+                  public_profile: Embedded Signup only works for people with
+                  a role on the app (Evaluador), which needs a Meta developer
+                  account. Optional and collapsed — most users never open it. */}
+              <details className="group rounded-lg border border-border p-3 text-sm">
+                <summary className="cursor-pointer list-none font-medium text-foreground marker:hidden">
+                  {t('quickAccessTitle')}
+                </summary>
+                <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{t('quickAccessIntro')}</p>
+                <ol className="mt-3 space-y-2 text-xs text-muted-foreground">
+                  <li>
+                    <span className="font-semibold text-foreground">1.</span> {t('quickAccessStep1')}{' '}
+                    <a
+                      href="https://developers.facebook.com/async/registration"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-primary underline underline-offset-2"
+                    >
+                      {t('quickAccessStep1Link')} ↗
+                    </a>
+                  </li>
+                  <li>
+                    <span className="font-semibold text-foreground">2.</span> {t('quickAccessStep2')}
+                  </li>
+                  <li>
+                    <span className="font-semibold text-foreground">3.</span> {t('quickAccessStep3')}{' '}
+                    <a
+                      href="https://developers.facebook.com/apps/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-medium text-primary underline underline-offset-2"
+                    >
+                      {t('quickAccessStep3Link')} ↗
+                    </a>
+                  </li>
+                  <li>
+                    <span className="font-semibold text-foreground">4.</span> {t('quickAccessStep4')}
+                  </li>
+                </ol>
+              </details>
+            </CardContent>
+          </Card>
+        )}
+        {showManual && (
         <Card>
           <CardHeader>
             <CardTitle className="text-foreground text-base">{t('setupInstructions')}</CardTitle>
@@ -793,10 +1205,10 @@ export function WhatsAppConfig() {
                 </AccordionTrigger>
                 <AccordionContent className="text-muted-foreground">
                   <ol className="list-decimal list-inside space-y-1 text-sm">
-                    <li>{t.rich('step3_1')}</li>
-                    <li>{t.rich('step3_2', { highlight: (chunks) => <strong className="text-foreground">{chunks}</strong> })}</li>
-                    <li>{t.rich('step3_3', { highlight: (chunks) => <strong className="text-foreground">{chunks}</strong> })}</li>
-                    <li>{t.rich('step3_4', { highlight: (chunks) => <strong className="text-foreground">{chunks}</strong> })}</li>
+                    <li>{t('step3_1')}</li>
+                    <li dangerouslySetInnerHTML={{ __html: t.raw('step3_2') }} />
+                    <li dangerouslySetInnerHTML={{ __html: t.raw('step3_3') }} />
+                    <li dangerouslySetInnerHTML={{ __html: t.raw('step3_4') }} />
                   </ol>
                 </AccordionContent>
               </AccordionItem>
@@ -810,11 +1222,11 @@ export function WhatsAppConfig() {
                 </AccordionTrigger>
                 <AccordionContent className="text-muted-foreground">
                   <ol className="list-decimal list-inside space-y-1 text-sm">
-                    <li>{t.rich('step4_1')}</li>
-                    <li>{t.rich('step4_2')}</li>
-                    <li>{t.rich('step4_3', { highlight: (chunks) => <strong className="text-foreground">{chunks}</strong> })}</li>
-                    <li>{t.rich('step4_4', { highlight: (chunks) => <strong className="text-foreground">{chunks}</strong> })}</li>
-                    <li>{t.rich('step4_5')}</li>
+                    <li>{t('step4_1')}</li>
+                    <li>{t('step4_2')}</li>
+                    <li dangerouslySetInnerHTML={{ __html: t.raw('step4_3') }} />
+                    <li dangerouslySetInnerHTML={{ __html: t.raw('step4_4') }} />
+                    <li>{t('step4_5')}</li>
                   </ol>
                 </AccordionContent>
               </AccordionItem>
@@ -833,6 +1245,7 @@ export function WhatsAppConfig() {
             </div>
           </CardContent>
         </Card>
+        )}
       </div>
     </div>
     </section>

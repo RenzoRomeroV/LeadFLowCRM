@@ -1,8 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { Loader2, MessageSquare, Pencil, Plus, Trash2, Zap } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ImageIcon,
+  Loader2,
+  MessageSquare,
+  Pencil,
+  Plus,
+  Trash2,
+  X,
+  Zap,
+} from "lucide-react";
 import { toast } from "sonner";
+import { useTranslations } from "next-intl";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -24,6 +34,7 @@ import {
   type InteractiveMessagePayload,
 } from "@/lib/whatsapp/interactive";
 import type { QuickReply, QuickReplyKind } from "@/types";
+import { MEDIA_MAX_BYTES_BY_KIND, uploadAccountMedia } from "@/lib/storage/upload-media";
 
 interface DraftState {
   id?: string;
@@ -31,6 +42,7 @@ interface DraftState {
   kind: QuickReplyKind;
   content_text: string;
   interactive_payload: InteractiveMessagePayload;
+  media_url: string | null;
 }
 
 function emptyDraft(): DraftState {
@@ -39,10 +51,14 @@ function emptyDraft(): DraftState {
     kind: "text",
     content_text: "",
     interactive_payload: blankButtonsPayload(),
+    media_url: null,
   };
 }
 
+const IMAGE_ACCEPT = "image/png,image/jpeg,image/webp";
+
 export function QuickRepliesManager() {
+  const t = useTranslations("Settings.quickReplies");
   const [items, setItems] = useState<QuickReply[]>([]);
   const [loading, setLoading] = useState(true);
   const [draft, setDraft] = useState<DraftState | null>(null);
@@ -72,18 +88,51 @@ export function QuickRepliesManager() {
       content_text: qr.content_text ?? "",
       interactive_payload:
         qr.interactive_payload ?? blankButtonsPayload(),
+      media_url: qr.media_url ?? null,
     });
+
+  const [uploading, setUploading] = useState(false);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+
+  // The image is uploaded right away (like the inbox composer) and stays as
+  // the quick reply's own object; replacing it never deletes the old one,
+  // because messages already sent may still show it.
+  const pickImage = useCallback(
+    async (file: File | undefined) => {
+      if (!file || !draft) return;
+      if (file.size > MEDIA_MAX_BYTES_BY_KIND.image) {
+        toast.error(t("imageTooBig"));
+        return;
+      }
+      setUploading(true);
+      try {
+        const { publicUrl } = await uploadAccountMedia("chat-media", file);
+        setDraft((d) => (d ? { ...d, media_url: publicUrl } : d));
+      } catch {
+        toast.error(t("imageUploadError"));
+      } finally {
+        setUploading(false);
+        if (imageInputRef.current) imageInputRef.current.value = "";
+      }
+    },
+    [draft, t],
+  );
 
   const save = useCallback(async () => {
     if (!draft) return;
     if (!draft.title.trim()) {
-      toast.error("Give the quick reply a name.");
+      toast.error(t("nameRequired"));
       return;
     }
     const payload =
       draft.kind === "interactive"
         ? { title: draft.title, kind: "interactive", interactive_payload: draft.interactive_payload }
-        : { title: draft.title, kind: "text", content_text: draft.content_text };
+        : {
+            title: draft.title,
+            kind: "text",
+            content_text: draft.content_text,
+            media_url: draft.media_url,
+          };
 
     setSaving(true);
     try {
@@ -97,41 +146,41 @@ export function QuickRepliesManager() {
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        toast.error(data.error ?? "Couldn't save the quick reply.");
+        toast.error(data.error ?? t("saveError"));
         return;
       }
-      toast.success(draft.id ? "Quick reply updated." : "Quick reply created.");
+      toast.success(draft.id ? t("updated") : t("created"));
       setDraft(null);
       await load();
     } catch {
-      toast.error("Couldn't save the quick reply.");
+      toast.error(t("saveError"));
     } finally {
       setSaving(false);
     }
-  }, [draft, load]);
+  }, [draft, load, t]);
 
   const remove = useCallback(
     async (id: string) => {
-      if (!window.confirm("Delete this quick reply?")) return;
+      if (!window.confirm(t("deleteConfirm"))) return;
       const res = await fetch(`/api/quick-replies/${id}`, { method: "DELETE" });
       if (!res.ok) {
-        toast.error("Couldn't delete the quick reply.");
+        toast.error(t("deleteError"));
         return;
       }
       await load();
     },
-    [load],
+    [load, t],
   );
 
   return (
     <div>
       <SettingsPanelHead
-        title="Respuestas rápidas"
-        description="Fragmentos reutilizables —texto sin formato o un mensaje interactivo guardado— que los agentes pueden insertar desde el editor de la bandeja de entrada."
+        title={t("title")}
+        description={t("description")}
         action={
           <Button onClick={openCreate}>
             <Plus className="mr-1 h-4 w-4" />
-            Nueva respuesta rápida
+            {t("new")}
           </Button>
         }
       />
@@ -142,7 +191,7 @@ export function QuickRepliesManager() {
         </div>
       ) : items.length === 0 ? (
         <p className="rounded-lg border border-dashed border-border py-10 text-center text-sm text-muted-foreground">
-          Aún no hay respuestas rápidas. Crea una para reutilizarla en todas las conversaciones.
+          {t("empty")}
         </p>
       ) : (
         <ul className="flex flex-col gap-2">
@@ -153,6 +202,9 @@ export function QuickRepliesManager() {
             >
               {qr.kind === "interactive" ? (
                 <Zap className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+              ) : qr.media_url ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={qr.media_url} alt="" className="h-10 w-10 shrink-0 rounded object-cover" />
               ) : (
                 <MessageSquare className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
               )}
@@ -185,38 +237,88 @@ export function QuickRepliesManager() {
       <Dialog open={!!draft} onOpenChange={(o) => !o && setDraft(null)}>
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
-            <DialogTitle>{draft?.id ? "Edit quick reply" : "New quick reply"}</DialogTitle>
+            <DialogTitle>{draft?.id ? t("edit") : t("new")}</DialogTitle>
           </DialogHeader>
           {draft && (
             <div className="max-h-[70vh] space-y-3 overflow-y-auto">
               <div>
-                <label className="mb-1 block text-xs text-muted-foreground">Name</label>
+                <label className="mb-1 block text-xs text-muted-foreground">{t("nameLabel")}</label>
                 <Input
                   value={draft.title}
                   onChange={(e) => setDraft({ ...draft, title: e.target.value })}
-                  placeholder="e.g. Business hours"
+                  placeholder={t("namePlaceholder")}
                   className="bg-muted text-foreground"
                 />
               </div>
               <div className="flex gap-2">
                 <KindTab
                   active={draft.kind === "text"}
-                  label="Text"
+                  label={t("kindText")}
                   onClick={() => setDraft({ ...draft, kind: "text" })}
                 />
                 <KindTab
                   active={draft.kind === "interactive"}
-                  label="Interactive"
+                  label={t("kindInteractive")}
                   onClick={() => setDraft({ ...draft, kind: "interactive" })}
                 />
               </div>
               {draft.kind === "text" ? (
-                <Textarea
-                  value={draft.content_text}
-                  onChange={(e) => setDraft({ ...draft, content_text: e.target.value })}
-                  placeholder="The message text to insert"
-                  className="min-h-28 bg-muted text-foreground"
-                />
+                <>
+                  <Textarea
+                    value={draft.content_text}
+                    onChange={(e) => setDraft({ ...draft, content_text: e.target.value })}
+                    placeholder={t("textPlaceholder")}
+                    className="min-h-28 bg-muted text-foreground"
+                  />
+                  <div>
+                    <label className="mb-1 block text-xs text-muted-foreground">{t("imageLabel")}</label>
+                    <input
+                      ref={imageInputRef}
+                      type="file"
+                      accept={IMAGE_ACCEPT}
+                      className="hidden"
+                      onChange={(e) => void pickImage(e.target.files?.[0])}
+                    />
+                    <div className="flex items-center gap-3">
+                      {draft.media_url && (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          src={draft.media_url}
+                          alt=""
+                          className="h-20 w-20 rounded-md border border-border object-cover"
+                        />
+                      )}
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={uploading}
+                          onClick={() => imageInputRef.current?.click()}
+                        >
+                          {uploading ? (
+                            <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+                          ) : (
+                            <ImageIcon className="mr-1 h-4 w-4" />
+                          )}
+                          {draft.media_url ? t("imageChange") : t("imageAdd")}
+                        </Button>
+                        {draft.media_url && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setDraft({ ...draft, media_url: null })}
+                          >
+                            <X className="mr-1 h-4 w-4" />
+                            {t("imageRemove")}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground">{t("imageHint")}</p>
+                  </div>
+                </>
               ) : (
                 <InteractiveBuilder
                   value={draft.interactive_payload}
@@ -227,11 +329,11 @@ export function QuickRepliesManager() {
           )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setDraft(null)} disabled={saving}>
-              Cancel
+              {t("cancel")}
             </Button>
             <Button onClick={save} disabled={saving}>
               {saving && <Loader2 className="mr-1 h-4 w-4 animate-spin" />}
-              Save
+              {t("save")}
             </Button>
           </DialogFooter>
         </DialogContent>

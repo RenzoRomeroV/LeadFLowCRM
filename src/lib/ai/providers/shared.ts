@@ -1,4 +1,7 @@
-import { AiError, type AiUsage, type ChatMessage } from '../types'
+import { AiError, type AiUsage, type ChatMessage, type ToolDefinition } from '../types'
+import { getT } from '@/lib/i18n/translate'
+
+const t = getT('LibErrors')
 
 // ============================================================
 // Bits shared by the OpenAI + Anthropic adapters.
@@ -10,6 +13,15 @@ export interface ProviderArgs {
   systemPrompt: string
   messages: ChatMessage[]
   timeoutMs: number
+  /** Custom OpenAI-compatible base URL; omitted for native providers. */
+  baseUrl?: string | null
+  /** Tools the model may call this turn. Omitted entirely for every
+   *  call site that doesn't pass it — existing behavior (auto-reply
+   *  without Google Calendar connected, drafts, the Playground) is
+   *  byte-identical. */
+  tools?: ToolDefinition[]
+  /** Output cap override; omitted = MAX_OUTPUT_TOKENS (existing behaviour). */
+  maxTokens?: number
 }
 
 /**
@@ -39,13 +51,13 @@ export function normalizeUsage(raw: {
 /** Map a fetch rejection (timeout / DNS / offline) to a typed AiError. */
 export function toNetworkError(err: unknown): AiError {
   if (err instanceof DOMException && err.name === 'TimeoutError') {
-    return new AiError('The AI provider took too long to respond.', {
+    return new AiError(t('ai.timeout'), {
       code: 'timeout',
       status: 504,
     })
   }
   const msg = err instanceof Error ? err.message : String(err)
-  return new AiError(`Could not reach the AI provider: ${msg}`, {
+  return new AiError(t('ai.unreachable', { message: msg }), {
     code: 'network_error',
     status: 502,
   })
@@ -77,10 +89,10 @@ export async function providerHttpError(
         : 'provider_error'
   const base =
     code === 'invalid_key'
-      ? `${provider} rejected the API key`
+      ? t('ai.invalidKey', { provider })
       : code === 'rate_limited'
-        ? `${provider} rate limit reached`
-        : `${provider} API error (${status})`
+        ? t('ai.rateLimited', { provider })
+        : t('ai.apiError', { provider, status: String(status) })
 
   return new AiError(detail ? `${base}: ${detail}` : base, {
     code,
@@ -88,6 +100,29 @@ export async function providerHttpError(
     // can show "invalid key"; everything else is an upstream 502.
     status: code === 'invalid_key' ? 401 : 502,
   })
+}
+
+/**
+ * Normalize an OpenAI-shaped tool call's `function.arguments` into a
+ * plain object. Most OpenAI-compatible backends send it JSON-encoded
+ * (per the real OpenAI API), but some already send a parsed object —
+ * `JSON.parse` would throw on that and silently discard real arguments
+ * if not handled here.
+ */
+export function parseToolCallArguments(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object') {
+    return raw as Record<string, unknown>
+  }
+  if (typeof raw === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>
+    } catch {
+      // Malformed JSON from the model — treat as no arguments rather
+      // than crashing the whole turn.
+    }
+  }
+  return {}
 }
 
 /**

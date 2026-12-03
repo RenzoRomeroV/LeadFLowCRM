@@ -1,19 +1,23 @@
 "use client";
 
-import type { Deal, PipelineStage } from "@/types";
-import { Calendar, Check, X } from "lucide-react";
+import type { Deal, DealStageEvent, PipelineStage } from "@/types";
+import { Bot, Calendar, Check, Phone, X } from "lucide-react";
 import { formatCurrency } from "@/lib/currency";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
+import { isBotMove } from "@/lib/pipelines/stage-events";
+import { dealCardView } from "@/lib/pipelines/deal-card-view";
+import { ContactAvatar } from "@/components/contacts/contact-avatar";
 
 interface DealCardProps {
   deal: Deal;
   stage: PipelineStage | null;
   onEdit: (deal: Deal) => void;
   isOverlay?: boolean;
+  lastEvent?: DealStageEvent;
 }
 
-function formatDate(dateStr: string) {
-  return new Date(dateStr).toLocaleDateString("en-US", {
+function formatDate(dateStr: string, locale: string) {
+  return new Date(dateStr).toLocaleDateString(locale, {
     month: "short",
     day: "numeric",
     year: "numeric",
@@ -26,9 +30,15 @@ function initials(name?: string, fallback?: string) {
   return source.charAt(0).toUpperCase();
 }
 
-export function DealCard({ deal, stage, onEdit, isOverlay }: DealCardProps) {
+/**
+ * Pipeline card. Leads with the customer (avatar, name, number, tags) so
+ * the board reads like a list of people; the deal title only shows when it
+ * adds something (bot-created deals are titled with the contact name).
+ */
+export function DealCard({ deal, stage, onEdit, isOverlay, lastEvent }: DealCardProps) {
   const t = useTranslations("Pipelines.card");
-  const contactLabel = deal.contact?.name || deal.contact?.phone || t("noContact");
+  const locale = useLocale();
+  const view = dealCardView(deal);
   const assigneeLabel = deal.assignee?.full_name || null;
 
   return (
@@ -54,54 +64,96 @@ export function DealCard({ deal, stage, onEdit, isOverlay }: DealCardProps) {
         style={{ backgroundColor: stage?.color ?? "#94a3b8" }}
       />
 
-      <div className="flex items-start justify-between gap-2">
-        <h4 className="flex-1 text-sm font-semibold leading-snug text-foreground break-words">
-          {deal.title}
-        </h4>
-        {deal.status === "won" && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-semibold text-primary">
-            <Check className="h-3 w-3" />
-            {t("won")}
-          </span>
-        )}
-        {deal.status === "lost" && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-red-500/15 px-2 py-0.5 text-[10px] font-semibold text-red-400">
-            <X className="h-3 w-3" />
-            {t("lost")}
-          </span>
-        )}
+      <div className="flex items-start gap-2.5">
+        <ContactAvatar
+          contact={{
+            avatarUrl: deal.contact?.avatar_url,
+            phone: deal.contact?.phone,
+            id: deal.contact?.id,
+            name: deal.contact?.name,
+          }}
+          className="size-9"
+        />
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start justify-between gap-2">
+            <h4 className="flex min-w-0 flex-1 items-center gap-1 text-sm font-semibold leading-snug text-foreground">
+              <span className="truncate">{view.heading}</span>
+              {isBotMove(lastEvent) && (
+                <span
+                  title={lastEvent?.reason || t("botMoved")}
+                  aria-label={t("botMoved")}
+                  className="shrink-0 text-primary"
+                >
+                  <Bot className="h-3.5 w-3.5" aria-hidden />
+                </span>
+              )}
+            </h4>
+            {deal.status === "won" && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-semibold text-primary">
+                <Check className="h-3 w-3" />
+                {t("won")}
+              </span>
+            )}
+            {deal.status === "lost" && (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-red-500/15 px-2 py-0.5 text-[10px] font-semibold text-red-400">
+                <X className="h-3 w-3" />
+                {t("lost")}
+              </span>
+            )}
+          </div>
+
+          {view.phone && (
+            <p className="mt-0.5 flex items-center gap-1 text-xs text-muted-foreground tabular-nums">
+              <Phone className="h-3 w-3 shrink-0" aria-hidden />
+              <span className="truncate">{view.phone}</span>
+            </p>
+          )}
+
+          {view.title && (
+            <p className="mt-0.5 truncate text-xs font-medium text-foreground/80">{view.title}</p>
+          )}
+        </div>
       </div>
 
-      {/* Contact row */}
-      <div className="mt-2 flex items-center gap-2">
-        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-muted text-[10px] font-semibold text-foreground">
-          {initials(deal.contact?.name, deal.contact?.phone)}
-        </span>
-        <span className="truncate text-xs text-muted-foreground">{contactLabel}</span>
-      </div>
+      {view.tags.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1">
+          {view.tags.map((tag) => (
+            <span
+              key={tag.id}
+              className="inline-flex max-w-[8rem] items-center truncate rounded-full px-2 py-0.5 text-[10px] font-medium"
+              style={{ backgroundColor: `${tag.color}26`, color: tag.color }}
+            >
+              {tag.name}
+            </span>
+          ))}
+          {view.extraTags > 0 && (
+            <span className="text-[10px] text-muted-foreground">+{view.extraTags}</span>
+          )}
+        </div>
+      )}
 
-      <div className="mt-2 flex items-center justify-between">
+      <div className="mt-2 flex items-center justify-between gap-2">
         <span className="text-sm font-bold text-primary">
           {formatCurrency(deal.value, deal.currency)}
         </span>
-        {deal.expected_close_date && (
-          <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
-            <Calendar className="h-3 w-3" />
-            {formatDate(deal.expected_close_date)}
-          </span>
-        )}
-      </div>
-
-      {assigneeLabel && (
-        <div className="mt-2 flex items-center justify-end">
-          <span
-            title={assigneeLabel}
-            className="flex h-5 w-5 items-center justify-center rounded-full bg-primary/15 text-[10px] font-semibold text-primary"
-          >
-            {initials(assigneeLabel)}
-          </span>
+        <div className="flex items-center gap-2">
+          {deal.expected_close_date && (
+            <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
+              <Calendar className="h-3 w-3" />
+              {formatDate(deal.expected_close_date, locale)}
+            </span>
+          )}
+          {assigneeLabel && (
+            <span
+              title={assigneeLabel}
+              className="flex h-5 w-5 items-center justify-center rounded-full bg-primary/15 text-[10px] font-semibold text-primary"
+            >
+              {initials(assigneeLabel)}
+            </span>
+          )}
         </div>
-      )}
+      </div>
     </button>
   );
 }

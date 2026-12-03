@@ -1,8 +1,15 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   resolve: {
     tsconfigPaths: true,
+    // `new URL(...).pathname` left a leading "/" in front of the drive letter on Windows
+    // ("/C:/Users/...") — not a valid filesystem path there, so every file importing
+    // "@app-messages" failed to resolve (64 test files errored out before running a single
+    // test; this never showed up in CI because it runs on Linux). fileURLToPath() normalizes
+    // per-platform instead of exposing the raw URL pathname.
+    alias: { "@app-messages": fileURLToPath(new URL("./messages/en.json", import.meta.url)) },
   },
   test: {
     environment: "node",

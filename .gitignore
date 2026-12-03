@@ -42,3 +42,9 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# supabase
+supabase/.temp/
+
+# Marketing landing: its own git repo, deployed separately to /opt/leadflow/landing
+/Landing-Leadflow/

@@ -9,6 +9,11 @@ import { encrypt, decrypt } from '@/lib/whatsapp/encryption'
 import { validateAiCredentials } from '@/lib/ai/validate'
 import { embedTexts } from '@/lib/ai/embeddings'
 import { AiError, type AiProvider } from '@/lib/ai/types'
+import { normalizeOpenAiCompatibleBaseUrl } from '@/lib/ai/providers/openai-compatible'
+import { canReuseStoredAiKey } from '@/lib/ai/stored-key'
+import { getT } from '@/lib/i18n/translate'
+
+const t = getT('Api')
 
 function bad(message: string) {
   return NextResponse.json({ error: message }, { status: 400 })
@@ -30,7 +35,7 @@ export async function GET() {
       // `api_key` is selected only to derive `has_key` — it is stripped
       // out below and never returned to the client.
       .select(
-        'provider, model, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, handoff_agent_id, api_key, embeddings_api_key, company_name, company_ruc, company_location, company_address, company_description',
+        'provider, model, base_url, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, handoff_agent_id, api_key, embeddings_api_key',
       )
       .eq('account_id', accountId)
       .maybeSingle()
@@ -38,7 +43,7 @@ export async function GET() {
     if (error) {
       console.error('[ai/config GET] fetch error:', error)
       return NextResponse.json(
-        { error: 'Failed to load AI configuration' },
+        { error: t('ai.loadConfigFailed') },
         { status: 500 },
       )
     }
@@ -75,14 +80,17 @@ export async function POST(request: Request) {
     if (!limit.success) return rateLimitResponse(limit)
 
     const body = await request.json().catch(() => null)
-    if (!body || typeof body !== 'object') return bad('Invalid request body')
+    if (!body || typeof body !== 'object') return bad(t('common.invalidRequestBody'))
 
-    const provider = body.provider as AiProvider | undefined
-    if ('provider' in body && provider !== 'openai' && provider !== 'anthropic' && provider !== 'groq') {
-      return bad('provider must be "openai", "anthropic", or "groq"')
+    const provider = body.provider as AiProvider
+    if (provider !== 'openai' && provider !== 'anthropic' && provider !== 'openai_compatible') {
+      return bad(t('ai.providerInvalid'))
     }
     const model = typeof body.model === 'string' ? body.model.trim() : ''
-    if ('model' in body && !model) return bad('model is required')
+    if (!model) return bad(t('ai.modelRequired'))
+
+    const baseUrlProvided = 'base_url' in body
+    const requestedBaseUrl = typeof body.base_url === 'string' ? body.base_url.trim() : ''
 
     const systemPrompt =
       typeof body.system_prompt === 'string' && body.system_prompt.trim()
@@ -110,15 +118,9 @@ export async function POST(request: Request) {
         .eq('account_id', accountId)
         .eq('user_id', rawHandoff)
         .maybeSingle()
-      if (!member) return bad('handoff_agent_id must be a member of this account')
+      if (!member) return bad(t('ai.handoffNotMember'))
       handoffAgentId = rawHandoff
     }
-
-    const companyName = typeof body.company_name === 'string' ? body.company_name.trim() : null
-    const companyRuc = typeof body.company_ruc === 'string' ? body.company_ruc.trim() : null
-    const companyLocation = typeof body.company_location === 'string' ? body.company_location.trim() : null
-    const companyAddress = typeof body.company_address === 'string' ? body.company_address.trim() : null
-    const companyDescription = typeof body.company_description === 'string' ? body.company_description.trim() : null
 
     const rawKey = typeof body.api_key === 'string' ? body.api_key.trim() : ''
 
@@ -131,38 +133,39 @@ export async function POST(request: Request) {
         : ''
     const clearEmbeddingsKey = body.embeddings_api_key === null
 
-    // Reuse the stored config when the form didn't send a fresh one.
+    // Reuse the stored key when the form didn't send a fresh one.
     const { data: existing } = await supabase
       .from('ai_configs')
-      .select('*')
+      .select('id, provider, model, base_url, api_key')
       .eq('account_id', accountId)
       .maybeSingle()
 
-    // Determine values to use: favor incoming body, fallback to existing, then defaults
-    const finalProvider = ('provider' in body ? provider : existing?.provider) || 'openai'
-    const finalModel = 'model' in body ? model : (existing?.model || '')
-    const finalSystemPrompt = 'system_prompt' in body ? systemPrompt : existing?.system_prompt
-    const finalIsActive = 'is_active' in body ? isActive : !!existing?.is_active
-    const finalAutoReplyEnabled = 'auto_reply_enabled' in body ? autoReplyEnabled : !!existing?.auto_reply_enabled
-    const finalMaxPer = 'auto_reply_max_per_conversation' in body ? maxPer : (existing?.auto_reply_max_per_conversation ?? 3)
-    
-    const finalCompanyName = 'company_name' in body ? companyName : existing?.company_name
-    const finalCompanyRuc = 'company_ruc' in body ? companyRuc : existing?.company_ruc
-    const finalCompanyLocation = 'company_location' in body ? companyLocation : existing?.company_location
-    const finalCompanyAddress = 'company_address' in body ? companyAddress : existing?.company_address
-    const finalCompanyDescription = 'company_description' in body ? companyDescription : existing?.company_description
-
     let apiKeyPlain: string
+    let baseUrl: string | null = null
+    if (provider === 'openai_compatible') {
+      const candidate = baseUrlProvided
+        ? requestedBaseUrl
+        : existing?.provider === 'openai_compatible'
+          ? (existing.base_url ?? '').trim()
+          : ''
+      if (!candidate) return bad(t('ai.baseUrlRequired'))
+      try {
+        normalizeOpenAiCompatibleBaseUrl(candidate)
+      } catch (err) {
+        return bad(err instanceof AiError ? err.message : t('ai.baseUrlInvalid'))
+      }
+      baseUrl = candidate
+    }
     if (rawKey) {
       apiKeyPlain = rawKey
-    } else if (existing?.api_key) {
+    } else if (existing?.api_key && canReuseStoredAiKey(existing, provider, baseUrl)) {
       try {
         apiKeyPlain = decrypt(existing.api_key)
       } catch {
-        return bad('Stored API key could not be decrypted — re-enter your key.')
+        return bad(t('ai.storedKeyReenter'))
       }
     } else {
-      return bad('api_key is required')
+      return bad(t('ai.apiKeyRequired'))
     }
 
     // Only spend a provider round-trip when the credentials that affect
@@ -172,24 +175,21 @@ export async function POST(request: Request) {
     const credentialsChanged =
       !existing ||
       rawKey !== '' ||
-      finalProvider !== existing.provider ||
-      finalModel !== existing.model
+      provider !== existing.provider ||
+      model !== existing.model ||
+      baseUrl !== (existing.base_url ?? null)
 
     if (credentialsChanged) {
       try {
         await validateAiCredentials({
-          provider: finalProvider,
-          model: finalModel,
+          provider,
+          model,
           apiKey: apiKeyPlain,
-          systemPrompt: finalSystemPrompt,
-          companyName: finalCompanyName,
-          companyRuc: finalCompanyRuc,
-          companyLocation: finalCompanyLocation,
-          companyAddress: finalCompanyAddress,
-          companyDescription: finalCompanyDescription,
-          isActive: finalIsActive,
-          autoReplyEnabled: finalAutoReplyEnabled,
-          autoReplyMaxPerConversation: finalMaxPer,
+          baseUrl,
+          systemPrompt,
+          isActive,
+          autoReplyEnabled,
+          autoReplyMaxPerConversation: maxPer,
           handoffAgentId: null,
           embeddingsApiKey: null,
         })
@@ -201,7 +201,7 @@ export async function POST(request: Request) {
           )
         }
         console.error('[ai/config POST] validation error:', err)
-        return bad('Could not validate the API key with the provider.')
+        return bad(t('ai.validateWithProviderFailed'))
       }
     }
 
@@ -213,29 +213,25 @@ export async function POST(request: Request) {
       } catch (err) {
         if (err instanceof AiError) {
           return NextResponse.json(
-            { error: `Embeddings key: ${err.message}`, code: err.code },
+            { error: t('ai.embeddingsKeyError', { message: err.message }), code: err.code },
             { status: 400 },
           )
         }
         console.error('[ai/config POST] embeddings validation error:', err)
-        return bad('Could not validate the embeddings key.')
+        return bad(t('ai.validateEmbeddingsFailed'))
       }
     }
 
     const encryptedKey = rawKey ? encrypt(rawKey) : null
-    const shared: Record<string, unknown> = {}
-
-    if ('provider' in body) shared.provider = finalProvider
-    if ('model' in body) shared.model = finalModel
-    if ('system_prompt' in body) shared.system_prompt = finalSystemPrompt
-    if ('is_active' in body) shared.is_active = finalIsActive
-    if ('auto_reply_enabled' in body) shared.auto_reply_enabled = finalAutoReplyEnabled
-    if ('auto_reply_max_per_conversation' in body) shared.auto_reply_max_per_conversation = finalMaxPer
-    if ('company_name' in body) shared.company_name = finalCompanyName
-    if ('company_ruc' in body) shared.company_ruc = finalCompanyRuc
-    if ('company_location' in body) shared.company_location = finalCompanyLocation
-    if ('company_address' in body) shared.company_address = finalCompanyAddress
-    if ('company_description' in body) shared.company_description = finalCompanyDescription
+    const shared: Record<string, unknown> = {
+      provider,
+      model,
+      base_url: baseUrl,
+      system_prompt: systemPrompt,
+      is_active: isActive,
+      auto_reply_enabled: autoReplyEnabled,
+      auto_reply_max_per_conversation: maxPer,
+    }
     // Only touch the handoff target when the form actually sent the field,
     // so a partial save (e.g. flipping a toggle) doesn't wipe it.
     if (handoffProvided) shared.handoff_agent_id = handoffAgentId
@@ -253,7 +249,7 @@ export async function POST(request: Request) {
       if (upErr) {
         console.error('[ai/config POST] update error:', upErr)
         return NextResponse.json(
-          { error: 'Failed to save AI configuration' },
+          { error: t('ai.saveConfigFailed') },
           { status: 500 },
         )
       }
@@ -267,7 +263,7 @@ export async function POST(request: Request) {
       if (insErr) {
         console.error('[ai/config POST] insert error:', insErr)
         return NextResponse.json(
-          { error: 'Failed to save AI configuration' },
+          { error: t('ai.saveConfigFailed') },
           { status: 500 },
         )
       }
@@ -295,7 +291,7 @@ export async function DELETE() {
     if (error) {
       console.error('[ai/config DELETE] error:', error)
       return NextResponse.json(
-        { error: 'Failed to delete AI configuration' },
+        { error: t('ai.deleteConfigFailed') },
         { status: 500 },
       )
     }

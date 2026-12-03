@@ -1,0 +1,6 @@
+# CRM-Nuevo background jobs (every minute). AUTOMATION_CRON_SECRET comes from .env.production.
+* * * * * . /etc/cron.env; curl -fsS -m 55 -H "x-cron-secret: $AUTOMATION_CRON_SECRET" http://crm:3000/api/automations/cron >/dev/null 2>&1
+* * * * * . /etc/cron.env; curl -fsS -m 55 -H "x-cron-secret: $AUTOMATION_CRON_SECRET" http://crm:3000/api/flows/cron >/dev/null 2>&1
+* * * * * . /etc/cron.env; curl -fsS -m 55 -H "x-cron-secret: $AUTOMATION_CRON_SECRET" http://crm:3000/api/publicidad/scheduled-sweep >/dev/null 2>&1
+* * * * * . /etc/cron.env; curl -fsS -m 55 -H "x-cron-secret: $AUTOMATION_CRON_SECRET" http://crm:3000/api/payments/cron >/dev/null 2>&1
+* * * * * . /etc/cron.env; curl -fsS -m 55 -H "x-cron-secret: $AUTOMATION_CRON_SECRET" http://crm:3000/api/prospecting/cron >/dev/null 2>&1

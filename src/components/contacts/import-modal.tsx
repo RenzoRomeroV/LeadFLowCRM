@@ -29,20 +29,14 @@ import {
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import {
-  AlertTriangle,
-  CheckCircle,
   Upload,
-  XCircle,
-  Tag,
   FileText,
   Loader2,
-  Phone,
-  User,
-  Mail,
-  Building2,
-  Hash,
+  CheckCircle,
+  XCircle,
+  AlertTriangle,
+  Tag,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import { useTranslations } from 'next-intl';
 
 const DEFAULT_TAG_COLOR = '#3b82f6';
@@ -148,7 +142,9 @@ export function ImportModal({
   const [result, setResult] = useState<{
     imported: number;
     skipped: number;
+    invalidPhone: number;
     failed: number;
+    failedDetails: { phone: string; name?: string; reason: string }[];
     tagsAssigned: number;
   } | null>(null);
 
@@ -174,17 +170,7 @@ export function ImportModal({
     setFile(selected);
     setResult(null);
 
-    let text = '';
-    if (selected.name.toLowerCase().endsWith('.xlsx') || selected.name.toLowerCase().endsWith('.xls')) {
-      const arrayBuffer = await selected.arrayBuffer();
-      const workbook = XLSX.read(arrayBuffer, { type: 'array' });
-      const firstSheetName = workbook.SheetNames[0];
-      const worksheet = workbook.Sheets[firstSheetName];
-      text = XLSX.utils.sheet_to_csv(worksheet);
-    } else {
-      text = await selected.text();
-    }
-
+    const text = await selected.text();
     const {
       rows,
       hasTagsColumn: csvHasTags,
@@ -230,16 +216,25 @@ export function ImportModal({
         data: { session },
       } = await supabase.auth.getSession();
       const user = session?.user;
-      if (!user) throw new Error('Not authenticated');
+      if (!user) throw new Error(t('notAuthenticated'));
       if (!accountId)
-        throw new Error('Your profile is not linked to an account.');
+        throw new Error(t('notLinkedToAccount'));
 
       let imported = 0;
       let skipped = 0;
       let failed = 0;
+      const failedDetails: { phone: string; name?: string; reason: string }[] =
+        [];
 
       // 1) De-dupe within the file by normalized phone (keep first).
-      const { unique, duplicates: inFileDupes } = dedupeByPhone(parsedRows);
+      //    Rows with no usable phone at all are counted separately —
+      //    they never duplicated anything, so lumping them into
+      //    `skipped` would misreport them as dupes (see dedupeByPhone).
+      const {
+        unique,
+        duplicates: inFileDupes,
+        invalid: invalidPhone,
+      } = dedupeByPhone(parsedRows);
       skipped += inFileDupes;
 
       // 2) Skip numbers already in this account. One read of the
@@ -325,6 +320,22 @@ export function ImportModal({
               skipped++;
             } else {
               failed++;
+              // Keep the actual DB error instead of discarding it —
+              // "N contacts failed" with no reason attached left no
+              // way to tell an RLS/constraint failure from a fluke,
+              // let alone which contact it was.
+              console.error(
+                '[contacts import] insert failed for',
+                row.phone,
+                singleErr
+              );
+              failedDetails.push({
+                phone: row.phone,
+                name: row.name ?? undefined,
+                reason:
+                  (singleErr as { message?: string } | null)?.message ||
+                  t('unknownReason'),
+              });
             }
           }
         } else {
@@ -357,7 +368,14 @@ export function ImportModal({
         toast.warning(t('toastTagsWarning'));
       }
 
-      setResult({ imported, skipped, failed, tagsAssigned });
+      setResult({
+        imported,
+        skipped,
+        invalidPhone,
+        failed,
+        failedDetails,
+        tagsAssigned,
+      });
       if (imported > 0) {
         toast.success(t('toastImported', { count: imported }));
         onImported();
@@ -368,11 +386,14 @@ export function ImportModal({
       if (skippedNames.length > 0) {
         const sample = skippedNames.slice(0, 3).join(', ');
         const more =
-          skippedNames.length > 3 ? ` (+${skippedNames.length - 3} more)` : '';
+          skippedNames.length > 3 ? t('toastTagsSkippedMore', { count: skippedNames.length - 3 }) : '';
         toast.info(t('toastTagsSkipped', { sample, more }));
       }
       if (skipped > 0) {
         toast.info(t('toastSkipped', { count: skipped }));
+      }
+      if (invalidPhone > 0) {
+        toast.warning(t('toastInvalidPhone', { count: invalidPhone }));
       }
       if (failed > 0) {
         toast.error(t('toastFailed', { count: failed }));
@@ -466,26 +487,16 @@ export function ImportModal({
                   {t('uploadDropzone')}
                 </p>
                 <p className="text-[11px] text-muted-foreground">
-                  .xlsx, .xls o .csv hasta el límite de tu navegador
+                  {t('uploadHint')}
                 </p>
               </>
             )}
           </div>
 
-          <div className="mt-4 text-center">
-            <a 
-              href="/plantilla-contactos.xlsx" 
-              download 
-              className="text-sm font-medium text-primary hover:underline"
-            >
-              📥 Descargar plantilla Excel de ejemplo
-            </a>
-          </div>
-
           <input
             ref={fileInputRef}
             type="file"
-            accept=".csv,text/csv,.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.xls,application/vnd.ms-excel"
+            accept=".csv,text/csv"
             onChange={handleFileChange}
             className="hidden"
           />
@@ -512,39 +523,24 @@ export function ImportModal({
                 <div className="overflow-x-auto">
                   <table className="w-full min-w-[32rem] text-xs">
                     <thead>
-                      <tr className="border-b border-blue-200 bg-blue-50/80">
-                        <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-blue-900">
-                          <div className="flex items-center gap-1.5">
-                            <Hash className="h-3.5 w-3.5" /> N°
-                          </div>
+                      <tr className="border-b border-border bg-background/60">
+                        <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground">
+                          {t('columns.phone')}
                         </th>
-                        <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-blue-900">
-                          <div className="flex items-center gap-1.5">
-                            <Phone className="h-3.5 w-3.5" /> {t('columns.phone')}
-                          </div>
+                        <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground">
+                          {t('columns.name')}
                         </th>
-                        <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-blue-900">
-                          <div className="flex items-center gap-1.5">
-                            <User className="h-3.5 w-3.5" /> {t('columns.name')}
-                          </div>
-                        </th>
-                        <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-blue-900">
-                          <div className="flex items-center gap-1.5">
-                            <Mail className="h-3.5 w-3.5" /> {t('columns.email')}
-                          </div>
+                        <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground">
+                          {t('columns.email')}
                         </th>
                         {previewHasCompany && (
-                          <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-blue-900">
-                            <div className="flex items-center gap-1.5">
-                              <Building2 className="h-3.5 w-3.5" /> {t('columns.company')}
-                            </div>
+                          <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground">
+                            {t('columns.company')}
                           </th>
                         )}
                         {previewHasTags && (
-                          <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-blue-900">
-                            <div className="flex items-center gap-1.5">
-                              <Tag className="h-3.5 w-3.5" /> {t('columns.tags')}
-                            </div>
+                          <th className="px-3 py-2 text-left font-medium whitespace-nowrap text-muted-foreground">
+                            {t('columns.tags')}
                           </th>
                         )}
                       </tr>
@@ -555,9 +551,6 @@ export function ImportModal({
                           key={i}
                           className="bg-popover/40 transition-colors hover:bg-muted/30"
                         >
-                          <td className="px-3 py-2 whitespace-nowrap text-muted-foreground font-medium text-[10px]">
-                            {i + 1}
-                          </td>
                           <td className="px-3 py-2 whitespace-nowrap text-muted-foreground">
                             <PreviewCell
                               value={row.phone}
@@ -630,6 +623,17 @@ export function ImportModal({
                     {t('resultSkipped', { count: result.skipped })}
                   </div>
                 )}
+                {result.invalidPhone > 0 && (
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-1.5 text-sm text-amber-400">
+                      <AlertTriangle className="size-4 shrink-0" />
+                      {t('resultInvalidPhone', { count: result.invalidPhone })}
+                    </div>
+                    <p className="pl-[1.375rem] text-xs text-muted-foreground">
+                      {t('invalidPhoneHint')}
+                    </p>
+                  </div>
+                )}
                 {result.failed > 0 && (
                   <div className="flex items-center gap-1.5 text-sm text-red-400">
                     <XCircle className="size-4 shrink-0" />
@@ -637,6 +641,27 @@ export function ImportModal({
                   </div>
                 )}
               </div>
+
+              {result.failedDetails.length > 0 && (
+                <div className="mt-3 space-y-1 border-t border-border/80 pt-3">
+                  <p className="text-[11px] font-semibold tracking-[0.14em] text-muted-foreground uppercase">
+                    {t('failedRowsHeading')}
+                  </p>
+                  <ul className="max-h-32 space-y-1 overflow-y-auto text-xs">
+                    {result.failedDetails.map((row, i) => (
+                      <li
+                        key={i}
+                        className="flex items-baseline gap-2 text-muted-foreground"
+                      >
+                        <span className="shrink-0 font-mono text-popover-foreground">
+                          {row.name ? `${row.name} (${row.phone})` : row.phone}
+                        </span>
+                        <span className="truncate">{row.reason}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
         </div>

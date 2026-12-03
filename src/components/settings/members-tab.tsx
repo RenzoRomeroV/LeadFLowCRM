@@ -127,7 +127,7 @@ function fmtExpiresIn(iso: string, t: (key: string, values?: Record<string, stri
 export function MembersTab() {
   const t = useTranslations('Settings.members');
   const tRoles = useTranslations('Settings.roles');
-  const { user, canManageMembers } = useAuth();
+  const { user, account, canManageMembers } = useAuth();
   const { getPresence, getRow, now } = usePresence();
 
   const [members, setMembers] = useState<Member[]>([]);
@@ -140,6 +140,41 @@ export function MembersTab() {
     null,
   );
 
+  // RQ2026-1004: which single member can see the Leads Web module.
+  // Seeded from the auth context's account summary, then kept in its
+  // own local state so a save doesn't need to refetch the whole
+  // account/profile tree.
+  const [leadsWebUserId, setLeadsWebUserId] = useState<string | null>(
+    account?.leads_web_user_id ?? null,
+  );
+  const [savingLeadsWebUser, setSavingLeadsWebUser] = useState(false);
+  useEffect(() => {
+    setLeadsWebUserId(account?.leads_web_user_id ?? null);
+  }, [account?.leads_web_user_id]);
+
+  async function handleLeadsWebUserChange(nextUserId: string | null) {
+    setSavingLeadsWebUser(true);
+    try {
+      const res = await fetch('/api/account', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ leads_web_user_id: nextUserId }),
+      });
+      if (!res.ok) {
+        const payload = await res.json().catch(() => ({}));
+        toast.error(payload.error || t('leadsWebUpdateFailed'));
+        return;
+      }
+      setLeadsWebUserId(nextUserId);
+      toast.success(t('leadsWebUpdated'));
+    } catch (err) {
+      console.error('[MembersTab] leads_web_user_id update error:', err);
+      toast.error(t('networkError'));
+    } finally {
+      setSavingLeadsWebUser(false);
+    }
+  }
+
   const loadEverything = useCallback(async () => {
     try {
       const [mres, ires] = await Promise.all([
@@ -151,7 +186,7 @@ export function MembersTab() {
 
       if (!mres.ok) {
         const payload = await mres.json().catch(() => ({}));
-        toast.error(payload.error || 'Failed to load members');
+        toast.error(payload.error || t('loadFailed'));
         return;
       }
       const mdata = (await mres.json()) as { members: Member[] };
@@ -160,7 +195,7 @@ export function MembersTab() {
       if (ires) {
         if (!ires.ok) {
           const payload = await ires.json().catch(() => ({}));
-          toast.error(payload.error || 'Failed to load invitations');
+          toast.error(payload.error || t('loadInvitationsFailed'));
           return;
         }
         const idata = (await ires.json()) as { invitations: Invitation[] };
@@ -170,11 +205,11 @@ export function MembersTab() {
       }
     } catch (err) {
       console.error('[MembersTab] load error:', err);
-      toast.error('Could not reach the server');
+      toast.error(t('networkError'));
     } finally {
       setLoading(false);
     }
-  }, [canManageMembers]);
+  }, [canManageMembers, t]);
 
   useEffect(() => {
     void loadEverything();
@@ -210,7 +245,7 @@ export function MembersTab() {
           ),
         );
         const payload = await res.json().catch(() => ({}));
-        toast.error(payload.error || 'Failed to update role');
+        toast.error(payload.error || t('updateRoleFailed'));
         return;
       }
       toast.success(t('updatedToast', { name: member.full_name || t('unnamed'), role: tRoles(nextRole) }));
@@ -222,7 +257,7 @@ export function MembersTab() {
         ),
       );
       console.error('[MembersTab] role change error:', err);
-      toast.error('Could not reach the server');
+      toast.error(t('networkError'));
     } finally {
       setPendingMemberAction(null);
     }
@@ -238,7 +273,7 @@ export function MembersTab() {
       );
       if (!res.ok) {
         const payload = await res.json().catch(() => ({}));
-        toast.error(payload.error || 'Failed to remove member');
+        toast.error(payload.error || t('removeFailed'));
         return;
       }
       toast.success(t('removedToast', { name: removingMember.full_name || t('unnamed') }));
@@ -248,7 +283,7 @@ export function MembersTab() {
       setRemovingMember(null);
     } catch (err) {
       console.error('[MembersTab] remove error:', err);
-      toast.error('Could not reach the server');
+      toast.error(t('networkError'));
     } finally {
       setPendingMemberAction(null);
     }
@@ -261,14 +296,14 @@ export function MembersTab() {
       });
       if (!res.ok) {
         const payload = await res.json().catch(() => ({}));
-        toast.error(payload.error || 'Failed to revoke invitation');
+        toast.error(payload.error || t('revokeFailed'));
         return;
       }
       toast.success(t('revokedToast'));
       setInvitations((prev) => prev.filter((i) => i.id !== invite.id));
     } catch (err) {
       console.error('[MembersTab] revoke error:', err);
-      toast.error('Could not reach the server');
+      toast.error(t('networkError'));
     }
   }
 
@@ -357,7 +392,7 @@ export function MembersTab() {
                             {member.avatar_url ? (
                               <AvatarImage
                                 src={member.avatar_url}
-                                alt={member.full_name || 'Member'}
+                                alt={member.full_name || t('memberAlt')}
                               />
                             ) : null}
                             <AvatarFallback className="bg-primary/10 text-sm font-medium text-primary">
@@ -428,7 +463,7 @@ export function MembersTab() {
                           className="w-32 bg-muted border-border text-foreground"
                           disabled={isBusy}
                         >
-                          <SelectValue />
+                          <SelectValue>{tRoles(member.role)}</SelectValue>
                         </SelectTrigger>
                         <SelectContent>
                           {EDITABLE_ROLES.map((r) => (
@@ -472,6 +507,47 @@ export function MembersTab() {
           </ul>
         </CardContent>
       </Card>
+
+      {/* Leads Web visibility — admin+ only. This module (RQ2026-1004)
+          is visible to exactly one member, not gated by role like
+          everything else, so it gets its own single-select here
+          rather than a per-row toggle in the roster above. */}
+      <RequireRole min="admin">
+        <div>
+          <h3 className="mb-2 text-sm font-semibold text-foreground">
+            {t('leadsWebAccessTitle')}
+          </h3>
+          <p className="mb-3 text-xs text-muted-foreground">
+            {t('leadsWebAccessDesc')}
+          </p>
+          <Select
+            value={leadsWebUserId ?? 'none'}
+            onValueChange={(v) =>
+              v && handleLeadsWebUserChange(v === 'none' ? null : v)
+            }
+          >
+            <SelectTrigger
+              className="w-64 bg-muted border-border text-foreground"
+              disabled={savingLeadsWebUser}
+            >
+              <SelectValue>
+                {leadsWebUserId
+                  ? members.find((m) => m.user_id === leadsWebUserId)
+                      ?.full_name || t('unnamed')
+                  : t('leadsWebAccessNone')}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="none">{t('leadsWebAccessNone')}</SelectItem>
+              {members.map((member) => (
+                <SelectItem key={member.user_id} value={member.user_id}>
+                  {member.full_name || member.email || t('unnamed')}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      </RequireRole>
 
       {/* Pending invitations — admin+ only */}
       <RequireRole min="admin">

@@ -27,6 +27,7 @@
 
 import type { Metadata } from 'next';
 import type { ReactNode } from 'react';
+import { AuthShell } from '@/components/auth/auth-shell';
 
 export const metadata: Metadata = {
   referrer: 'no-referrer',
@@ -35,10 +36,8 @@ export const metadata: Metadata = {
   robots: { index: false, follow: false },
 };
 
+// Same LeadFlow frame as the (auth) screens, so accepting an invitation
+// looks like part of the same flow as login / signup.
 export default function JoinLayout({ children }: { children: ReactNode }) {
-  return (
-    <div className="flex min-h-screen items-center justify-center bg-background px-4">
-      {children}
-    </div>
-  );
+  return <AuthShell>{children}</AuthShell>;
 }

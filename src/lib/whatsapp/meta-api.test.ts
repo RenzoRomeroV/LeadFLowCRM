@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   INTERACTIVE_LIMITS,
+  MetaApiError,
   sendInteractiveButtons,
   sendInteractiveList,
+  subscribeWabaToApp,
 } from "./meta-api";
 
 // All assertions in this file run BEFORE the network call. We stub fetch
@@ -265,5 +267,62 @@ describe("sendInteractiveList — validation", () => {
         },
       },
     });
+  });
+});
+
+describe("subscribeWabaToApp", () => {
+  const okFetch = () => vi.fn(async () => new Response("{}", { status: 200 }));
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("posts with no body when no override is given", async () => {
+    const fetchMock = okFetch();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await subscribeWabaToApp({ wabaId: "444", accessToken: "tok" });
+
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toMatch(/\/444\/subscribed_apps$/);
+    expect(init.method).toBe("POST");
+    expect(init.body).toBeUndefined();
+  });
+
+  it("sends override_callback_uri and verify_token as JSON when given", async () => {
+    const fetchMock = okFetch();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await subscribeWabaToApp({
+      wabaId: "444",
+      accessToken: "tok",
+      overrideCallbackUri: "https://crm.example/api/whatsapp/webhook",
+      verifyToken: "vt",
+    });
+
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toEqual({
+      override_callback_uri: "https://crm.example/api/whatsapp/webhook",
+      verify_token: "vt",
+    });
+    expect((init.headers as Record<string, string>)["Content-Type"]).toBe(
+      "application/json",
+    );
+  });
+
+  it("throws MetaApiError on a non-ok response", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ error: { message: "nope", code: 100 } }), {
+            status: 400,
+          }),
+      ),
+    );
+
+    await expect(
+      subscribeWabaToApp({ wabaId: "444", accessToken: "tok" }),
+    ).rejects.toBeInstanceOf(MetaApiError);
   });
 });

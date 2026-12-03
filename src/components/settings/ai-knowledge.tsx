@@ -15,6 +15,8 @@ import {
   CardDescription,
 } from '@/components/ui/card';
 import { useTranslations } from 'next-intl';
+import { useAuth } from '@/hooks/use-auth';
+import { triggerPriceScan } from '@/lib/prices/ui-helpers';
 
 interface DocSummary {
   id: string;
@@ -43,6 +45,7 @@ export function AiKnowledgeCard({
   const [reindexing, setReindexing] = useState(false);
   const loadedAccountIdRef = useRef<string | null>(null);
   const t = useTranslations('Settings.aiKnowledge');
+  const { canManageMembers } = useAuth();
 
   const fetchDocs = useCallback(async () => {
     setLoading(true);
@@ -113,6 +116,7 @@ export function AiKnowledgeCard({
         // A 200 with `warning` means saved but indexing degraded.
         if (data.warning) toast.warning(data.warning);
         else toast.success(isNew ? t('saveSuccessNew') : t('saveSuccessUpdate'));
+        if (canManageMembers) triggerPriceScan();
         cancelEdit();
         await fetchDocs();
       } else {
@@ -130,6 +134,7 @@ export function AiKnowledgeCard({
       const res = await fetch(`/api/ai/knowledge/${id}`, { method: 'DELETE' });
       if (res.ok) {
         toast.success(t('removeSuccess'));
+        if (canManageMembers) triggerPriceScan();
         setDocs((d) => d.filter((x) => x.id !== id));
       } else {
         const data = await res.json();
@@ -145,7 +150,26 @@ export function AiKnowledgeCard({
     try {
       const res = await fetch('/api/ai/knowledge/reindex', { method: 'POST' });
       const data = await res.json();
-      if (res.ok && data.success) {
+      const failed: string[] = Array.isArray(data.failed) ? data.failed : [];
+      const keywordOnly: string[] = Array.isArray(data.keyword_only) ? data.keyword_only : [];
+      if (res.ok && failed.length > 0) {
+        const titleById = new Map(docs.map((d) => [d.id, d.title]));
+        toast.error(
+          t('reindexWithFailures', {
+            reindexed: data.reindexed,
+            total: data.total,
+            failedCount: failed.length,
+            titles: failed.map((id) => titleById.get(id) ?? id).join(', '),
+          }),
+        );
+      } else if (res.ok && data.success && keywordOnly.length > 0) {
+        toast.warning(
+          t('reindexKeywordOnly', {
+            count: data.reindexed,
+            keywordOnlyCount: keywordOnly.length,
+          }),
+        );
+      } else if (res.ok && data.success) {
         toast.success(t('reindexSuccess', { count: data.reindexed }));
       } else {
         toast.error(data.error ?? t('reindexFailed'));
@@ -199,7 +223,7 @@ export function AiKnowledgeCard({
                           size="sm"
                           className="h-8 w-8 p-0"
                           onClick={() => void openEdit(doc.id)}
-                          title="Edit"
+                          title={t('editDoc')}
                         >
                           <Pencil className="h-4 w-4" />
                         </Button>
@@ -208,7 +232,7 @@ export function AiKnowledgeCard({
                           size="sm"
                           className="h-8 w-8 p-0 text-destructive hover:text-destructive"
                           onClick={() => void remove(doc.id)}
-                          title="Delete"
+                          title={t('deleteDoc')}
                         >
                           <Trash2 className="h-4 w-4" />
                         </Button>

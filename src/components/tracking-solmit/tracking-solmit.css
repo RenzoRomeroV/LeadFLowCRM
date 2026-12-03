@@ -1,0 +1,67 @@
+/*
+ * Tracking Solmit — categorical palette for the channel donut, device bars
+ * and click-type pills. Validated with the dataviz palette checker against
+ * each mode's surface (dark = default, like the app's :root).
+ */
+.ts-root {
+  --ts-cat-1: #3b82f6;
+  --ts-cat-2: #10b981;
+  --ts-cat-3: #d97706;
+  --ts-cat-4: #8b5cf6;
+  --ts-cat-5: #ec4899;
+  --ts-cat-6: #0891b2;
+  --ts-cat-other: oklch(0.55 0.01 260);
+}
+
+html[data-mode="light"] .ts-root {
+  --ts-cat-1: #2563eb;
+  --ts-cat-2: #059669;
+  --ts-cat-3: #d97706;
+  --ts-cat-4: #7c3aed;
+  --ts-cat-5: #db2777;
+  --ts-cat-6: #0891b2;
+  --ts-cat-other: oklch(0.7 0.01 260);
+}
+
+/* OSM tiles are light-only: dim them in dark mode so the map sits in the page. */
+html:not([data-mode="light"]) .ts-map .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(0.9) contrast(0.9) saturate(0.6);
+}
+
+.ts-map .leaflet-container {
+  background: var(--muted);
+  font-family: inherit;
+}
+
+.ts-map .leaflet-control-attribution {
+  background: color-mix(in oklch, var(--card) 85%, transparent);
+  color: var(--muted-foreground);
+  font-size: 10px;
+}
+
+.ts-map .leaflet-control-attribution a {
+  color: var(--muted-foreground);
+}
+
+.ts-map .leaflet-tooltip {
+  background: var(--popover);
+  color: var(--popover-foreground);
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.15);
+  font-size: 12px;
+}
+
+.ts-map .leaflet-tooltip-top::before {
+  border-top-color: var(--border);
+}
+
+.ts-map .leaflet-bar a {
+  background: var(--card);
+  color: var(--foreground);
+  border-color: var(--border);
+}
+
+.ts-map .ts-bubble {
+  fill: var(--primary);
+  stroke: var(--primary);
+}

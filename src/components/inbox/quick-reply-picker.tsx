@@ -79,6 +79,9 @@ export function QuickReplyPicker({
                   >
                     {qr.kind === "interactive" ? (
                       <Zap className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                    ) : qr.media_url ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img src={qr.media_url} alt="" className="h-9 w-9 shrink-0 rounded object-cover" />
                     ) : (
                       <MessageSquare className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
                     )}

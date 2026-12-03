@@ -6,7 +6,7 @@
 // whether the account is on OpenAI or Anthropic.
 // ============================================================
 
-export type AiProvider = 'openai' | 'anthropic' | 'groq'
+export type AiProvider = 'openai' | 'anthropic' | 'openai_compatible'
 
 /**
  * Account AI setup, decrypted and ready to use. Produced by
@@ -16,13 +16,10 @@ export type AiProvider = 'openai' | 'anthropic' | 'groq'
 export interface AiConfig {
   provider: AiProvider
   model: string
+  /** Base URL for OpenAI-compatible providers; null for native providers. */
+  baseUrl: string | null
   apiKey: string
   systemPrompt: string | null
-  companyName: string | null
-  companyRuc: string | null
-  companyLocation: string | null
-  companyAddress: string | null
-  companyDescription: string | null
   isActive: boolean
   autoReplyEnabled: boolean
   autoReplyMaxPerConversation: number
@@ -43,6 +40,26 @@ export interface ChatMessage {
 }
 
 /**
+ * A function the model may call (RQ2026-1002 Fase D's
+ * `book_appointment`, so far the only user). `parameters` is a JSON
+ * Schema object, translated into each provider's own tool-definition
+ * shape by its adapter.
+ */
+export interface ToolDefinition {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+}
+
+/** What the model asked to call, with its arguments already parsed out
+ *  of whatever wire format the provider used (OpenAI: a JSON string;
+ *  Anthropic: already an object). */
+export interface ToolCall {
+  name: string
+  arguments: Record<string, unknown>
+}
+
+/**
  * Token counts for one provider call, normalized across OpenAI
  * (`prompt`/`completion`) and Anthropic (`input`/`output`). Null when
  * the provider didn't return usage. Logged to `ai_usage_log`.
@@ -53,20 +70,27 @@ export interface AiUsage {
   totalTokens: number
 }
 
-/** Raw text + usage a provider adapter returns before handoff parsing. */
+/** Raw text + usage a provider adapter returns before handoff parsing.
+ *  `text` is empty and `toolCall` is set when the model called a tool
+ *  instead of replying with text (providers never return both). */
 export interface ProviderResult {
   text: string
   usage: AiUsage | null
+  toolCall: ToolCall | null
 }
 
 /** Outcome of a generation call. */
 export interface GenerateResult {
-  /** The reply text, with any handoff sentinel stripped. */
+  /** The reply text, with any handoff sentinel stripped. Empty when
+   *  `toolCall` is set. */
   text: string
   /** True when the model asked to hand off to a human (auto-reply mode). */
   handoff: boolean
   /** Provider token usage for this call, or null when unavailable. */
   usage: AiUsage | null
+  /** Set when the model called a tool instead of replying with text —
+   *  callers that didn't pass `tools` never see this populated. */
+  toolCall: ToolCall | null
 }
 
 /**

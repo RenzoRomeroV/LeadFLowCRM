@@ -1,6 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { NextIntlClientProvider } from 'next-intl';
-import { getLocale, getMessages } from 'next-intl/server';
+import { getLocale, getMessages, getTranslations } from 'next-intl/server';
 import { Inter } from "next/font/google";
 import Script from "next/script";
 import "./globals.css";
@@ -20,19 +20,25 @@ const inter = Inter({
   subsets: ["latin"],
 });
 
-export const metadata: Metadata = {
+export async function generateMetadata(): Promise<Metadata> {
+  const t = await getTranslations("Metadata");
+  return {
+    ...metadata,
+    description: t("description"),
+  };
+}
+
+const metadata: Metadata = {
   title: {
-    default: "LeadFlow Solmit",
-    template: "%s — LeadFlow Solmit",
+    default: "LeadFlow",
+    template: "%s — LeadFlow",
   },
-  description: "Self-hostable CRM template for WhatsApp.",
   robots: {
     index: false,
     follow: false,
   },
-  icons: {
-    icon: [{ url: "/images/Solmit1.png" }],
-  },
+  // Tab icon: `src/app/icon.png` (LeadFlow mark, from public/img/Logo.png).
+  // Next's file convention injects the <link rel="icon"> automatically.
   formatDetection: {
     email: false,
     address: false,

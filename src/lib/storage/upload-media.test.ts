@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildMediaPath, MEDIA_MAX_BYTES_BY_KIND } from "./upload-media";
 
 const ACCOUNT = "11111111-2222-3333-4444-555555555555";
@@ -31,6 +31,17 @@ describe("buildMediaPath", () => {
     const path = buildMediaPath(ACCOUNT, "README", 1700000000000);
     expect(path).toBe(`account-${ACCOUNT}/1700000000000-README.bin`);
   });
+
+  it("omits the timestamp when passed null, for callers needing a stable path", () => {
+    const path = buildMediaPath(ACCOUNT, "photo.png", null);
+    expect(path).toBe(`account-${ACCOUNT}/photo.png`);
+  });
+
+  it("nests a subfolder below account-<id>, leaving the RLS segment first", () => {
+    const path = buildMediaPath(ACCOUNT, "photo.png", null, "inbound");
+    expect(path).toBe(`account-${ACCOUNT}/inbound/photo.png`);
+    expect(path.split("/")[0]).toBe(`account-${ACCOUNT}`);
+  });
 });
 
 describe("MEDIA_MAX_BYTES_BY_KIND", () => {
@@ -42,5 +53,21 @@ describe("MEDIA_MAX_BYTES_BY_KIND", () => {
     expect(MEDIA_MAX_BYTES_BY_KIND.video).toBe(16 * 1024 * 1024);
     expect(MEDIA_MAX_BYTES_BY_KIND.audio).toBe(16 * 1024 * 1024);
     expect(MEDIA_MAX_BYTES_BY_KIND.document).toBe(16 * 1024 * 1024);
+  });
+});
+
+describe("deleteAccountMedia", () => {
+  it("never deletes a shared object (empty path = a quick reply's image)", async () => {
+    vi.resetModules();
+    const remove = vi.fn().mockResolvedValue({ error: null });
+    vi.doMock("@/lib/supabase/client", () => ({
+      createClient: () => ({ storage: { from: () => ({ remove }) } }),
+    }));
+    const { deleteAccountMedia } = await import("./upload-media");
+    await deleteAccountMedia("chat-media", "");
+    expect(remove).not.toHaveBeenCalled();
+    await deleteAccountMedia("chat-media", "account-1/x.jpg");
+    expect(remove).toHaveBeenCalledWith(["account-1/x.jpg"]);
+    vi.doUnmock("@/lib/supabase/client");
   });
 });

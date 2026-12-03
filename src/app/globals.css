@@ -4,6 +4,35 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* Thin, subtle scrollbar (rounded thumb in the border color, no track) for
+   containers that may overflow, e.g. tables in narrow cards. */
+@utility scrollbar-thin {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+  &::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  &::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  &::-webkit-scrollbar-thumb {
+    background: var(--border);
+    border-radius: 9999px;
+  }
+  &::-webkit-scrollbar-thumb:hover {
+    background: var(--muted-foreground);
+  }
+}
+
+/* Scrolls normally (wheel, trackpad, keyboard) but draws no scrollbar. */
+@utility scrollbar-none {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -48,6 +77,10 @@
   --color-primary-hover: var(--primary-hover);
   --color-primary-soft: var(--primary-soft);
   --color-primary-soft-2: var(--primary-soft-2);
+  --color-status-good: var(--status-good);
+  --color-status-warning: var(--status-warning);
+  --color-status-serious: var(--status-serious);
+  --color-status-critical: var(--status-critical);
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
   --radius-lg: var(--radius);
@@ -114,9 +147,22 @@ html[data-mode="dark"] {
   --sidebar-accent: oklch(0.22 0.01 260);
   --sidebar-accent-foreground: oklch(0.985 0 0);
   --sidebar-border: oklch(0.28 0.01 260);
+  --status-good: #0ca30c;
+  --status-warning: #fab219;
+  --status-serious: #ec835a;
+  --status-critical: #e05252;
 }
 
-html[data-mode="light"] {
+/* `.force-light` re-applies the light tokens to a subtree, e.g. the white
+   form panel of the auth screens, which must stay light in dark mode.
+   It also pins native controls (checkboxes, autofill, scrollbars) to the
+   light scheme — the viewport declares `colorScheme: "dark light"`, so
+   without this they follow a dark OS and draw dark on the white panel. */
+.force-light {
+  color-scheme: light;
+}
+html[data-mode="light"],
+.force-light {
   --background: oklch(0.99 0.002 260);
   --foreground: oklch(0.21 0.01 260);
   --card: oklch(1 0 0);
@@ -143,6 +189,10 @@ html[data-mode="light"] {
   --sidebar-accent: oklch(0.96 0.004 260);
   --sidebar-accent-foreground: oklch(0.25 0.01 260);
   --sidebar-border: oklch(0.922 0.004 260);
+  --status-good: #0b7f0b;
+  --status-warning: #946100;
+  --status-serious: #c2532a;
+  --status-critical: #c43232;
 }
 
 /* ---- ACCENT: primary color ---- */
@@ -224,7 +274,39 @@ html[data-theme="rose"] {
   body {
     @apply bg-background text-foreground;
   }
+  .recharts-cartesian-axis-tick-value {
+    fill: var(--muted-foreground);
+  }
   html {
     @apply font-sans;
   }
+}
+/* ---- Auth screens (login, MFA, passwords, invitation): gentle motion ---- */
+@keyframes auth-kenburns {
+  from { transform: scale(1); }
+  to { transform: scale(1.08) translate(-1%, -1%); }
+}
+@keyframes auth-rise {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes auth-slide {
+  from { opacity: 0; transform: translateX(-18px); }
+  to { opacity: 1; transform: none; }
+}
+/* LeadFlow brand accent inside the auth form panel, so every auth screen
+   (not just the login) uses the same blue/teal instead of the app accent. */
+.auth-brand {
+  --primary: #1e9c92;
+  --primary-foreground: #ffffff;
+  --primary-hover: #178a81;
+  --primary-soft: rgb(32 178 166 / 0.12);
+  --primary-soft-2: rgb(32 178 166 / 0.2);
+  --ring: #20b2a6;
+}
+.auth-kenburns { animation: auth-kenburns 22s ease-in-out infinite alternate; }
+.auth-rise { animation: auth-rise 0.8s ease-out both; }
+.auth-slide { animation: auth-slide 0.8s 0.15s ease-out both; }
+@media (prefers-reduced-motion: reduce) {
+  .auth-kenburns, .auth-rise, .auth-slide { animation: none; }
 }

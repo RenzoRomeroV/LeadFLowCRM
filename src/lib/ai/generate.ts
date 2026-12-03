@@ -4,11 +4,13 @@ import {
   type AiUsage,
   type ChatMessage,
   type GenerateResult,
+  type ProviderResult,
+  type ToolDefinition,
 } from './types'
 import { HANDOFF_SENTINEL, aiRequestTimeoutMs } from './defaults'
 import { generateOpenAi } from './providers/openai'
+import { generateOpenAiCompatible } from './providers/openai-compatible'
 import { generateAnthropic } from './providers/anthropic'
-import { generateGroq } from './providers/groq'
 
 export interface GenerateArgs {
   config: AiConfig
@@ -16,34 +18,48 @@ export interface GenerateArgs {
   systemPrompt: string
   /** Recent conversation turns, oldest first. */
   messages: ChatMessage[]
+  /** Tools the model may call this turn (RQ2026-1002's
+   *  `book_appointment`, so far the only one). Omitted entirely for
+   *  every existing call site — their behavior is unchanged. */
+  tools?: ToolDefinition[]
+  /** Optional output-token cap (default MAX_OUTPUT_TOKENS). */
+  maxTokens?: number
+  /** Optional provider timeout in ms (default `aiRequestTimeoutMs()`). */
+  timeoutMs?: number
 }
 
 /**
  * Generate the next reply from the account's configured provider.
  * Dispatches to the right adapter, then parses the handoff sentinel out
- * of the raw text. Throws `AiError` on any provider/network failure.
+ * of the raw text — unless the model called a tool instead of
+ * replying, in which case the tool call is returned as-is (handoff
+ * parsing doesn't apply to an empty-text tool-call turn). Throws
+ * `AiError` on any provider/network failure.
  */
 export async function generateReply(args: GenerateArgs): Promise<GenerateResult> {
-  const { config, systemPrompt, messages } = args
-  const timeoutMs = aiRequestTimeoutMs()
+  const { config, systemPrompt, messages, tools, maxTokens } = args
+  const timeoutMs = args.timeoutMs ?? aiRequestTimeoutMs()
   const providerArgs = {
     apiKey: config.apiKey,
     model: config.model,
     systemPrompt,
     messages,
     timeoutMs,
+    baseUrl: config.baseUrl,
+    tools,
+    maxTokens,
   }
 
-  let result: { text: string; usage: AiUsage | null }
+  let result: ProviderResult
   switch (config.provider) {
     case 'openai':
       result = await generateOpenAi(providerArgs)
       break
+    case 'openai_compatible':
+      result = await generateOpenAiCompatible(providerArgs)
+      break
     case 'anthropic':
       result = await generateAnthropic(providerArgs)
-      break
-    case 'groq':
-      result = await generateGroq(providerArgs)
       break
     default:
       throw new AiError(`Unsupported AI provider: ${config.provider}`, {
@@ -52,6 +68,9 @@ export async function generateReply(args: GenerateArgs): Promise<GenerateResult>
       })
   }
 
+  if (result.toolCall) {
+    return { text: '', handoff: false, usage: result.usage, toolCall: result.toolCall }
+  }
   return parseGeneration(result.text, result.usage)
 }
 
@@ -68,5 +87,5 @@ export function parseGeneration(
 ): GenerateResult {
   const handoff = raw.includes(HANDOFF_SENTINEL)
   const text = raw.split(HANDOFF_SENTINEL).join('').trim()
-  return { text, handoff, usage }
+  return { text, handoff, usage, toolCall: null }
 }

@@ -7,11 +7,13 @@ import {
   matchesContactFilters,
   normalizeConversations,
 } from "@/lib/inbox/conversations";
+import { applyInboxFilter, type InboxFilter } from "@/lib/inbox/inbox-filters";
 import { cn } from "@/lib/utils";
 import type { Conversation, ConversationStatus, Tag } from "@/types";
 import { Search, ChevronDown, X } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
+import { getDateLocale } from "@/i18n/date-locale";
 import { Input } from "@/components/ui/input";
 import {
   DropdownMenu,
@@ -21,6 +23,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { conversationBadge } from "@/lib/inbox/conversation-badge";
+import { isUnsupportedMessageText } from "@/lib/whatsapp/unsupported-message";
+import { ContactAvatar } from "@/components/contacts/contact-avatar";
 
 interface ConversationListProps {
   activeConversationId: string | null;
@@ -34,6 +39,7 @@ interface ConversationListProps {
    * or the tab was throttled. Optional so existing callers keep working.
    */
   resyncToken?: number;
+  initialFilter?: InboxFilter;
 }
 
 const STATUS_COLORS: Record<ConversationStatus, string> = {
@@ -43,28 +49,35 @@ const STATUS_COLORS: Record<ConversationStatus, string> = {
 };
 
 
-
-type InboxFilter = ConversationStatus | "all" | "unread";
-
 export function ConversationList({
   activeConversationId,
   onSelect,
   conversations,
   onConversationsLoaded,
   resyncToken = 0,
+  initialFilter = "all",
 }: ConversationListProps) {
   const t = useTranslations("Inbox.conversationList");
   
   const FILTER_OPTIONS: { label: string; value: InboxFilter }[] = useMemo(() => [
     { label: t("filterAll"), value: "all" },
     { label: t("filterUnread"), value: "unread" },
+    { label: t("filterWaiting"), value: "waiting" },
+    { label: t("filterUnassigned"), value: "unassigned" },
+    { label: t("filterExpiring"), value: "expiring" },
     { label: t("filterOpen"), value: "open" },
     { label: t("filterPending"), value: "pending" },
     { label: t("filterClosed"), value: "closed" },
   ], [t]);
 
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<InboxFilter>("all");
+  const [filter, setFilter] = useState<InboxFilter>(initialFilter);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
   const [loading, setLoading] = useState(true);
   // Contact-based filters (issue #272). Tags use OR logic (a conversation
   // matches if its contact carries any selected tag), consistent with
@@ -159,13 +172,7 @@ export function ConversationList({
   }, [tags]);
 
   const filtered = useMemo(() => {
-    let result = conversations;
-
-    if (filter === "unread") {
-      result = result.filter((c) => c.unread_count > 0);
-    } else if (filter !== "all") {
-      result = result.filter((c) => c.status === filter);
-    }
+    let result = applyInboxFilter(conversations, filter, now);
 
     // Contact-based filters (tags via OR logic, exact company match).
     if (selectedTagIds.length > 0 || selectedCompany !== null) {
@@ -188,7 +195,7 @@ export function ConversationList({
     }
 
     return result;
-  }, [conversations, filter, search, selectedTagIds, selectedCompany]);
+  }, [conversations, filter, now, search, selectedTagIds, selectedCompany]);
 
   const toggleTag = useCallback((id: string) => {
     setSelectedTagIds((prev) =>
@@ -436,9 +443,10 @@ function ConversationItem({
   onSelect,
   t,
 }: ConversationItemProps) {
+  const dateLocale = getDateLocale(useLocale());
   const contact = conversation.contact;
   const displayName = contact?.name || contact?.phone || t("unknown");
-  const initials = displayName.charAt(0).toUpperCase();
+  const badge = conversationBadge(conversation);
 
   const handleClick = useCallback(() => {
     onSelect(conversation);
@@ -446,6 +454,7 @@ function ConversationItem({
 
   const timeAgo = conversation.last_message_at
     ? formatDistanceToNow(new Date(conversation.last_message_at), {
+        locale: dateLocale,
         addSuffix: false,
       })
     : "";
@@ -459,17 +468,14 @@ function ConversationItem({
       )}
     >
       {/* Avatar */}
-      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-muted text-sm font-medium text-foreground">
-        {contact?.avatar_url ? (
-          <img
-            src={contact.avatar_url}
-            alt={displayName}
-            className="h-10 w-10 rounded-full object-cover"
-          />
-        ) : (
-          initials
-        )}
-      </div>
+      <ContactAvatar
+        contact={{
+          avatarUrl: contact?.avatar_url,
+          phone: contact?.phone,
+          id: contact?.id,
+          name: displayName,
+        }}
+      />
 
       {/* Content */}
       <div className="min-w-0 flex-1">
@@ -477,26 +483,34 @@ function ConversationItem({
           <span className="truncate text-sm font-medium text-foreground">
             {displayName}
           </span>
-          <span className="shrink-0 text-[10px] text-muted-foreground">{timeAgo}</span>
+          <span
+            className={cn(
+              "shrink-0 text-[10px]",
+              badge?.kind === "unread" ? "font-semibold text-status-good" : "text-muted-foreground"
+            )}
+          >
+            {timeAgo}
+          </span>
         </div>
         <div className="mt-0.5 flex items-center justify-between gap-2">
           <p className="truncate text-xs text-muted-foreground">
-            {conversation.last_message_text || t("noMessagesYet")}
-          </p>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {conversation.unread_count > 0 && (
-              <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-bold text-primary-foreground">
-                {conversation.unread_count}
-              </span>
+            {isUnsupportedMessageText(conversation.last_message_text) ? (
+              <span className="italic">{t("unsupported")}</span>
+            ) : (
+              conversation.last_message_text || t("noMessagesYet")
             )}
+          </p>
+          {/* WhatsApp-style: green unread counter, cleared when the chat is opened. */}
+          {badge?.kind === "unread" ? (
+            <span className="flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-status-good px-1.5 text-[11px] font-bold text-white tabular-nums">
+              {badge.count > 99 ? "99+" : badge.count}
+            </span>
+          ) : badge?.kind === "status" ? (
             <span
-              className={cn(
-                "h-2 w-2 rounded-full",
-                STATUS_COLORS[conversation.status]
-              )}
-              title={conversation.status}
+              className={cn("h-2 w-2 shrink-0 rounded-full", STATUS_COLORS[badge.status])}
+              title={badge.status}
             />
-          </div>
+          ) : null}
         </div>
       </div>
     </button>

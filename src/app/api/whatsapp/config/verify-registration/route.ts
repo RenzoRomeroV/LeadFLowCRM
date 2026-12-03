@@ -4,7 +4,13 @@ import { decrypt } from '@/lib/whatsapp/encryption'
 import {
   getSubscribedApps,
   verifyPhoneNumber,
+  type SubscribedApp,
 } from '@/lib/whatsapp/meta-api'
+import { getBaseUrl } from '@/lib/base-url'
+import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit'
+import { getT } from '@/lib/i18n/translate'
+
+const t = getT('Api')
 
 /**
  * GET /api/whatsapp/config/verify-registration
@@ -27,16 +33,29 @@ import {
  * Returns 200 in every case so the UI can render diagnostic detail
  * rather than a generic error toast. The combined `live` flag is
  * what the UI badges on.
+ *
+ * Webhook-override diagnostic (additive, does not affect `live`):
+ *   override_callback_uri — the per-WABA override on our app's
+ *                    subscribed_apps entry, or null
+ *   override_matches — true when that override is this deployment's
+ *                    `/api/whatsapp/webhook`, false when our entry has
+ *                    no override or another one (Meta then routes to
+ *                    the App's default callback / elsewhere), null when
+ *                    it could not be determined (no waba_id, the Meta
+ *                    call failed, or our entry is not identifiable)
  */
-export async function GET() {
+export async function GET(request: Request) {
   const supabase = await createClient()
   const {
     data: { user },
     error: authError,
   } = await supabase.auth.getUser()
   if (authError || !user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    return NextResponse.json({ error: t('common.unauthorized') }, { status: 401 })
   }
+
+  const limit = checkRateLimit(`whatsapp-admin:${user.id}`, RATE_LIMITS.whatsappAdmin)
+  if (!limit.success) return rateLimitResponse(limit)
 
   // whatsapp_config is one-row-per-account post-017. Resolve the
   // caller's account_id so a teammate who joined an existing account
@@ -51,7 +70,7 @@ export async function GET() {
     return NextResponse.json({
       live: false,
       checks: { config_exists: false },
-      message: 'Your profile is not linked to an account.',
+      message: t('common.profileNotLinked'),
     })
   }
 
@@ -65,7 +84,7 @@ export async function GET() {
     return NextResponse.json({
       live: false,
       checks: { config_exists: false },
-      message: 'No WhatsApp configuration saved yet.',
+      message: t('whatsappConfig.noConfigShort'),
     })
   }
 
@@ -80,7 +99,7 @@ export async function GET() {
         token_decryptable: false,
       },
       message:
-        'Stored access token can\'t be decrypted — likely ENCRYPTION_KEY changed. Re-enter the token to repair.',
+        t('whatsappConfig.tokenUndecryptable'),
     })
   }
 
@@ -98,6 +117,8 @@ export async function GET() {
     locally_marked_registered: config.registered_at != null,
   }
   const errors: string[] = []
+  let overrideCallbackUri: string | null = null
+  let overrideMatches: boolean | null = null
 
   // 1. Phone metadata
   try {
@@ -108,7 +129,7 @@ export async function GET() {
     checks.phone_metadata_ok = true
   } catch (err) {
     errors.push(
-      `Phone metadata check failed: ${err instanceof Error ? err.message : String(err)}`,
+      t('whatsappConfig.phoneCheckFailed', { message: err instanceof Error ? err.message : String(err) }),
     )
   }
 
@@ -126,17 +147,23 @@ export async function GET() {
       checks.waba_subscribed_to_app = subs.length > 0
       if (!checks.waba_subscribed_to_app) {
         errors.push(
-          'WABA has no subscribed apps. Re-save the configuration to subscribe.',
+          t('whatsappConfig.wabaNoApps'),
         )
+      }
+      const ours = findOurSubscribedApp(subs)
+      if (ours) {
+        overrideCallbackUri = ours.override_callback_uri?.trim() || null
+        overrideMatches =
+          overrideCallbackUri === `${getBaseUrl(request)}/api/whatsapp/webhook`
       }
     } catch (err) {
       errors.push(
-        `WABA subscription check failed: ${err instanceof Error ? err.message : String(err)}`,
+        t('whatsappConfig.wabaCheckFailed', { message: err instanceof Error ? err.message : String(err) }),
       )
     }
   } else {
     errors.push(
-      'No WABA ID on file — webhooks can\'t be wired without it. Add it in the form and re-save.',
+      t('whatsappConfig.noWabaId'),
     )
   }
 
@@ -152,5 +179,22 @@ export async function GET() {
     last_registration_error: config.last_registration_error ?? null,
     registered_at: config.registered_at ?? null,
     subscribed_apps_at: config.subscribed_apps_at ?? null,
+    override_callback_uri: overrideCallbackUri,
+    override_matches: overrideMatches,
   })
+}
+
+/**
+ * Our app's entry in `GET /{waba}/subscribed_apps`: the one whose id is
+ * `META_APP_ID` (the platform App used by Quick connect); failing that,
+ * the only entry when there is exactly one (a manual token from the
+ * user's own App). Null when it can't be told apart.
+ */
+function findOurSubscribedApp(subs: SubscribedApp[]): SubscribedApp | null {
+  const appId = process.env.META_APP_ID?.trim()
+  if (appId) {
+    const match = subs.find((s) => s.whatsapp_business_api_data?.id === appId)
+    if (match) return match
+  }
+  return subs.length === 1 ? subs[0] : null
 }

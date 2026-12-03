@@ -4,6 +4,7 @@ import type {
   AutomationTriggerConfig,
   AutomationTriggerType,
 } from '@/types'
+import { getT } from '@/lib/i18n/translate'
 
 export type TemplateSlug =
   | 'welcome_message'
@@ -28,11 +29,21 @@ export interface AutomationTemplateDefinition {
   steps: TemplateStepSeed[]
 }
 
+const t = getT('StarterAutomations')
+
+/** Comma-separated keyword list from the catalogue → trimmed array. */
+function keywords(key: string): string[] {
+  return t(key)
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean)
+}
+
 export const AUTOMATION_TEMPLATES: Record<TemplateSlug, AutomationTemplateDefinition> = {
   welcome_message: {
     slug: 'welcome_message',
-    name: 'Mensaje de Bienvenida',
-    description: 'Respuesta automática de saludo para contactos nuevos.',
+    name: t('welcome_message.name'),
+    description: t('welcome_message.description'),
     // first_inbound_message (added in PR #33) catches both brand-new
     // contacts AND manually-added/imported contacts on their first-ever
     // reply, which is what a user setting up a "welcome" automation
@@ -44,7 +55,7 @@ export const AUTOMATION_TEMPLATES: Record<TemplateSlug, AutomationTemplateDefini
       {
         step_type: 'send_message',
         step_config: {
-          text: "¡Hola! 👋 Gracias por comunicarte con nosotros. Te responderemos en breve.",
+          text: t('welcome_message.text'),
         },
       },
       {
@@ -55,8 +66,8 @@ export const AUTOMATION_TEMPLATES: Record<TemplateSlug, AutomationTemplateDefini
   },
   out_of_office: {
     slug: 'out_of_office',
-    name: 'Fuera de Horario',
-    description: 'Respuesta automática fuera del horario laboral para no dejar a nadie esperando.',
+    name: t('out_of_office.name'),
+    description: t('out_of_office.description'),
     trigger_type: 'new_message_received',
     trigger_config: {},
     steps: [
@@ -70,8 +81,7 @@ export const AUTOMATION_TEMPLATES: Record<TemplateSlug, AutomationTemplateDefini
       {
         step_type: 'send_message',
         step_config: {
-          text:
-            "¡Gracias por tu mensaje! Nuestro equipo está fuera de línea ahora mismo (9am–6pm) y te responderá a primera hora mañana.",
+          text: t('out_of_office.text'),
         },
         parent_index: 0,
         branch: 'yes',
@@ -80,19 +90,18 @@ export const AUTOMATION_TEMPLATES: Record<TemplateSlug, AutomationTemplateDefini
   },
   lead_qualifier: {
     slug: 'lead_qualifier',
-    name: 'Calificador de prospectos',
-    description: 'Haz preguntas de calificación para filtrar prospectos entrantes.',
+    name: t('lead_qualifier.name'),
+    description: t('lead_qualifier.description'),
     trigger_type: 'keyword_match',
     trigger_config: {
-      keywords: ['precio', 'cotizacion', 'comprar', 'info'],
+      keywords: keywords('lead_qualifier.keywords'),
       match_type: 'contains',
     },
     steps: [
       {
         step_type: 'send_message',
         step_config: {
-          text:
-            "¡Genial — felices de ayudarte con los precios! Una pregunta rápida: ¿aproximadamente para cuántas personas necesitas el sistema?",
+          text: t('lead_qualifier.text'),
         },
       },
       {
@@ -107,20 +116,19 @@ export const AUTOMATION_TEMPLATES: Record<TemplateSlug, AutomationTemplateDefini
   },
   follow_up_reminder: {
     slug: 'follow_up_reminder',
-    name: 'Recordatorio de seguimiento',
-    description: 'Envía un recordatorio si un contacto no ha respondido en 24 horas.',
-    trigger_type: 'new_message_received',
-    trigger_config: {},
+    name: t('follow_up_reminder.name'),
+    description: t('follow_up_reminder.description'),
+    // Fires once per silence: the business wrote last and the customer
+    // hasn't answered in 3 h (see no-reply-sweep.ts). The old version
+    // ("new message received → wait 1 day → send") nudged customers
+    // after every message they sent, even mid-conversation.
+    trigger_type: 'no_reply_timeout',
+    trigger_config: { hours: 3 },
     steps: [
-      {
-        step_type: 'wait',
-        step_config: { amount: 1, unit: 'days' },
-      },
       {
         step_type: 'send_message',
         step_config: {
-          text:
-            "Pasando por aquí — ¿tuviste alguna otra duda? ¡Estamos felices de ayudarte!",
+          text: t('follow_up_reminder.text'),
         },
       },
     ],

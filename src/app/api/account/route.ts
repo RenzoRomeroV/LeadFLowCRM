@@ -23,6 +23,10 @@ import {
   rateLimitResponse,
   RATE_LIMITS,
 } from "@/lib/rate-limit";
+import { isUuid } from "@/lib/api/v1/pagination";
+import { getT } from "@/lib/i18n/translate";
+
+const t = getT("Api");
 
 export async function GET() {
   try {
@@ -52,30 +56,74 @@ export async function PATCH(request: Request) {
     );
     if (!limit.success) return rateLimitResponse(limit);
 
-    const body = (await request.json().catch(() => null)) as
-      | { name?: unknown }
-      | null;
-    const rawName = body?.name;
+    const rawBody = await request.json().catch(() => null);
+    const body =
+      rawBody && typeof rawBody === "object"
+        ? (rawBody as { name?: unknown; leads_web_user_id?: unknown })
+        : null;
 
-    if (typeof rawName !== "string") {
+    const hasName = body && "name" in body;
+    const hasLeadsWebUserId = body && "leads_web_user_id" in body;
+    if (!hasName && !hasLeadsWebUserId) {
       return NextResponse.json(
-        { error: "'name' must be a string" },
+        { error: t('account.nameMustBeString') },
         { status: 400 },
       );
     }
 
-    const name = rawName.trim();
-    if (name.length === 0) {
-      return NextResponse.json(
-        { error: "Account name cannot be empty" },
-        { status: 400 },
-      );
+    const update: { name?: string; leads_web_user_id?: string | null } = {};
+
+    if (hasName) {
+      const rawName = body!.name;
+      if (typeof rawName !== "string") {
+        return NextResponse.json(
+          { error: t('account.nameMustBeString') },
+          { status: 400 },
+        );
+      }
+      const name = rawName.trim();
+      if (name.length === 0) {
+        return NextResponse.json(
+          { error: t('account.nameEmpty') },
+          { status: 400 },
+        );
+      }
+      if (name.length > MAX_NAME_LEN) {
+        return NextResponse.json(
+          { error: t('account.nameTooLong', { max: MAX_NAME_LEN }) },
+          { status: 400 },
+        );
+      }
+      update.name = name;
     }
-    if (name.length > MAX_NAME_LEN) {
-      return NextResponse.json(
-        { error: `Account name must be ${MAX_NAME_LEN} characters or fewer` },
-        { status: 400 },
-      );
+
+    if (hasLeadsWebUserId) {
+      const raw = body!.leads_web_user_id;
+      if (raw === null) {
+        update.leads_web_user_id = null;
+      } else if (typeof raw !== "string" || !isUuid(raw)) {
+        return NextResponse.json(
+          { error: t('account.leadsWebUserIdInvalid') },
+          { status: 400 },
+        );
+      } else {
+        // The designated user must be a member of this same account —
+        // this module is visible to exactly one of THIS account's
+        // people, never an arbitrary user id (RQ2026-1004).
+        const { data: member } = await ctx.supabase
+          .from("profiles")
+          .select("user_id")
+          .eq("account_id", ctx.accountId)
+          .eq("user_id", raw)
+          .maybeSingle();
+        if (!member) {
+          return NextResponse.json(
+            { error: t('account.leadsWebUserIdNotMember') },
+            { status: 400 },
+          );
+        }
+        update.leads_web_user_id = raw;
+      }
     }
 
     // RLS allows this UPDATE because accounts_update requires
@@ -83,20 +131,26 @@ export async function PATCH(request: Request) {
     // guaranteed the caller is admin+.
     const { data, error } = await ctx.supabase
       .from("accounts")
-      .update({ name })
+      .update(update)
       .eq("id", ctx.accountId)
-      .select("id, name")
+      .select("id, name, leads_web_user_id")
       .single();
 
     if (error) {
       console.error("[PATCH /api/account] update error:", error);
       return NextResponse.json(
-        { error: "Failed to update account" },
+        { error: t('account.updateFailed') },
         { status: 500 },
       );
     }
 
-    return NextResponse.json({ account: data });
+    return NextResponse.json({
+      account: {
+        id: data.id,
+        name: data.name,
+        leadsWebUserId: data.leads_web_user_id ?? null,
+      },
+    });
   } catch (err) {
     return toErrorResponse(err);
   }

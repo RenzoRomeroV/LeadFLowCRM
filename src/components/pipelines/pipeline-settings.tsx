@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   DndContext,
   PointerSensor,
@@ -19,6 +19,11 @@ import { CSS } from "@dnd-kit/utilities";
 import { createClient } from "@/lib/supabase/client";
 import type { Pipeline, PipelineStage } from "@/types";
 import {
+  buildStageUpdateRows,
+  reconcileStages,
+  sortByPosition,
+} from "@/lib/pipelines/stage-sync";
+import {
   Dialog,
   DialogContent,
   DialogHeader,
@@ -28,6 +33,18 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import Link from "next/link";
+import { useAuth } from "@/hooks/use-auth";
+import { automationUpdates, validAppointmentStageId } from "@/lib/pipelines/automation-settings";
 import {
   Trash2,
   Plus,
@@ -71,6 +88,7 @@ export function PipelineSettings({
 }: PipelineSettingsProps) {
   const t = useTranslations("Pipelines.settings");
   const supabase = createClient();
+  const { accountId } = useAuth();
 
   const [name, setName] = useState(pipeline.name);
   const [localStages, setLocalStages] = useState<PipelineStage[]>(stages);
@@ -79,17 +97,59 @@ export function PipelineSettings({
   const [saving, setSaving] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [aiAutoMove, setAiAutoMove] = useState(pipeline.ai_auto_move ?? false);
+  const [autoCreate, setAutoCreate] = useState(
+    pipeline.auto_create_from_whatsapp ?? false,
+  );
+  const [appointmentStageId, setAppointmentStageId] = useState<string | null>(
+    pipeline.appointment_stage_id ?? null,
+  );
+  const [aiActive, setAiActive] = useState<boolean | null>(null);
+  const wasOpen = useRef(false);
 
   // Reset form state when the dialog opens or its prop inputs change
   // — legitimate prop-driven sync.
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpen.current = false;
+      return;
+    }
+    if (wasOpen.current) {
+      setLocalStages((current) => reconcileStages(current, stages));
+      return;
+    }
+    wasOpen.current = true;
     setName(pipeline.name);
-    setLocalStages([...stages].sort((a, b) => a.position - b.position));
+    setAiAutoMove(pipeline.ai_auto_move ?? false);
+    setAutoCreate(pipeline.auto_create_from_whatsapp ?? false);
+    setAppointmentStageId(pipeline.appointment_stage_id ?? null);
+    setLocalStages(sortByPosition(stages));
     setShowDeleteConfirm(false);
   }, [open, pipeline, stages]);
   /* eslint-enable react-hooks/set-state-in-effect */
+
+  useEffect(() => {
+    if (!open || !accountId) return;
+    let cancelled = false;
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setAiActive(null);
+    supabase
+      .from("ai_configs")
+      .select("is_active")
+      .eq("account_id", accountId)
+      .maybeSingle()
+      .then(({ data, error }) => {
+        if (error) {
+          console.error("Failed to load ai_configs:", error.message);
+          return;
+        }
+        if (!cancelled) setAiActive(Boolean(data?.is_active));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, accountId, supabase]);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -107,24 +167,73 @@ export function PipelineSettings({
   async function handleSave() {
     setSaving(true);
 
+    const existing = await supabase
+      .from("pipeline_stages")
+      .select("id")
+      .eq("pipeline_id", pipeline.id);
+    if (existing.error) {
+      setSaving(false);
+      toast.error(t("toastFailedSave"));
+      return;
+    }
+    const existingIds = new Set((existing.data ?? []).map((row) => row.id as string));
+
     // One upsert for all stages — batches N stage writes into a single
     // round-trip. Previous implementation did N sequential UPDATEs which
     // latency-scaled linearly with stage count.
-    const stageRows = localStages.map((s, i) => ({
-      id: s.id,
-      pipeline_id: s.pipeline_id,
-      name: s.name,
-      color: s.color,
-      position: i,
-    }));
+    const stageRows = buildStageUpdateRows(localStages, existingIds);
 
-    const [renameRes, stagesRes] = await Promise.all([
-      supabase
+    // Only one pipeline per account may auto-create deals (unique index):
+    // turn the others off BEFORE enabling this one.
+    if (!accountId) {
+      setSaving(false);
+      toast.error(t("toastFailedSave"));
+      return;
+    }
+    const others = await supabase
+      .from("pipelines")
+      .select("id, auto_create_from_whatsapp")
+      .eq("account_id", accountId)
+      .neq("id", pipeline.id);
+    if (others.error) {
+      setSaving(false);
+      toast.error(t("toastFailedSave"));
+      return;
+    }
+    const { turnOffAutoCreateIds, pipelineUpdate } = automationUpdates(
+      pipeline.id,
+      {
+        ai_auto_move: aiAutoMove,
+        auto_create_from_whatsapp: autoCreate,
+        appointment_stage_id: validAppointmentStageId(
+          appointmentStageId,
+          localStages,
+        ),
+      },
+      (others.data ?? []) as Array<{ id: string; auto_create_from_whatsapp: boolean }>,
+    );
+    if (turnOffAutoCreateIds.length > 0) {
+      const off = await supabase
         .from("pipelines")
-        .update({ name: name.trim() })
-        .eq("id", pipeline.id),
-      supabase.from("pipeline_stages").upsert(stageRows, { onConflict: "id" }),
-    ]);
+        .update({ auto_create_from_whatsapp: false })
+        .in("id", turnOffAutoCreateIds);
+      if (off.error) {
+        setSaving(false);
+        toast.error(t("toastFailedSave"));
+        return;
+      }
+    }
+
+    // Sequential, stopping at the first error.
+    const renameRes = await supabase
+      .from("pipelines")
+      .update({ name: name.trim(), ...pipelineUpdate })
+      .eq("id", pipeline.id);
+    const stagesRes = renameRes.error
+      ? { error: null }
+      : await supabase
+          .from("pipeline_stages")
+          .upsert(stageRows, { onConflict: "id" });
 
     setSaving(false);
 
@@ -156,9 +265,10 @@ export function PipelineSettings({
       toast.error(t("toastFailedAddStage"));
       return;
     }
-    setLocalStages([...localStages, data as PipelineStage]);
+    setLocalStages((current) => [...current, data as PipelineStage]);
     setNewStageName("");
     setNewStageColor(STAGE_COLORS[(localStages.length + 1) % STAGE_COLORS.length]);
+    onStagesChanged();
   }
 
   async function handleRemoveStage(stageId: string) {
@@ -179,7 +289,9 @@ export function PipelineSettings({
       toast.error(t("toastFailedDeleteStage"));
       return;
     }
-    setLocalStages(localStages.filter((s) => s.id !== stageId));
+    setLocalStages((current) => current.filter((s) => s.id !== stageId));
+    setAppointmentStageId((cur) => (cur === stageId ? null : cur));
+    onStagesChanged();
   }
 
   async function handleDeletePipeline() {
@@ -274,6 +386,14 @@ export function PipelineSettings({
                             updated[index] = { ...updated[index], color: v };
                             setLocalStages(updated);
                           }}
+                          onCriteriaChange={(v) => {
+                            const updated = [...localStages];
+                            updated[index] = {
+                              ...updated[index],
+                              auto_move_criteria: v,
+                            };
+                            setLocalStages(updated);
+                          }}
                           onRemove={() => handleRemoveStage(stage.id)}
                           colors={STAGE_COLORS}
                           t={t}
@@ -282,6 +402,10 @@ export function PipelineSettings({
                     </div>
                   </SortableContext>
                 </DndContext>
+
+                <p className="text-xs text-muted-foreground">
+                  {t("criteriaHelp")}
+                </p>
 
                 {/* Add new stage */}
                 <div className="mt-1 flex flex-wrap gap-1">
@@ -298,7 +422,7 @@ export function PipelineSettings({
                             ? "var(--foreground)"
                             : "transparent",
                       }}
-                      aria-label={`Pick color ${color}`}
+                      aria-label={t("pickColor", { color })}
                     />
                   ))}
                 </div>
@@ -325,6 +449,67 @@ export function PipelineSettings({
                 </div>
               </div>
 
+              <div className="grid gap-3 rounded-lg border border-border p-3">
+                <Label className="text-foreground">{t("aiAutomation")}</Label>
+
+                <div className="flex items-start justify-between gap-3">
+                  <span className="text-sm text-muted-foreground">
+                    {t("aiAutoMove")}
+                  </span>
+                  <Switch checked={aiAutoMove} onCheckedChange={setAiAutoMove} />
+                </div>
+                {aiAutoMove && aiActive === false && (
+                  <p className="text-xs text-amber-500">
+                    {t.rich("aiInactiveWarning", {
+                      link: (chunks) => (
+                        <Link href="/agents" className="underline">
+                          {chunks}
+                        </Link>
+                      ),
+                    })}
+                  </p>
+                )}
+
+                <div className="grid gap-1">
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="text-sm text-muted-foreground">
+                      {t("autoCreate")}
+                    </span>
+                    <Switch checked={autoCreate} onCheckedChange={setAutoCreate} />
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {t("autoCreateHelp")}
+                  </p>
+                </div>
+
+                <div className="grid gap-2">
+                  <span className="text-sm text-muted-foreground">
+                    {t("appointmentStage")}
+                  </span>
+                  <Select
+                    value={appointmentStageId ?? "none"}
+                    onValueChange={(v) =>
+                      setAppointmentStageId(!v || v === "none" ? null : String(v))
+                    }
+                  >
+                    <SelectTrigger className="w-full border-border bg-muted text-foreground">
+                      <SelectValue>
+                        {localStages.find((s) => s.id === appointmentStageId)
+                          ?.name ?? t("dontMove")}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">{t("dontMove")}</SelectItem>
+                      {localStages.map((s) => (
+                        <SelectItem key={s.id} value={s.id}>
+                          {s.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
               <Button
                 variant="outline"
                 onClick={onCreateNewPipeline}
@@ -337,9 +522,8 @@ export function PipelineSettings({
 
             <DialogFooter className="border-border bg-popover/50">
               <Button
-                variant="destructive"
                 onClick={() => setShowDeleteConfirm(true)}
-                className="mr-auto bg-red-600 hover:bg-red-700"
+                className="mr-auto bg-red-600 text-white hover:bg-red-700"
               >
                 {t("deletePipeline")}
               </Button>
@@ -369,6 +553,7 @@ function SortableStageRow({
   stage,
   onNameChange,
   onColorChange,
+  onCriteriaChange,
   onRemove,
   colors,
   t,
@@ -376,6 +561,7 @@ function SortableStageRow({
   stage: PipelineStage;
   onNameChange: (v: string) => void;
   onColorChange: (v: string) => void;
+  onCriteriaChange: (v: string) => void;
   onRemove: () => void;
   colors: string[];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -394,31 +580,41 @@ function SortableStageRow({
     <div
       ref={setNodeRef}
       style={style}
-      className="flex items-center gap-2 rounded-lg border border-border bg-muted p-2"
+      className="rounded-lg border border-border bg-muted p-2"
     >
-      <button
-        type="button"
-        {...attributes}
-        {...listeners}
-        className="cursor-grab touch-none text-muted-foreground hover:text-foreground active:cursor-grabbing"
-        aria-label={t("dragToReorder")}
-      >
-        <GripVertical className="h-4 w-4" />
-      </button>
-      <ColorSwatch value={stage.color} onChange={onColorChange} colors={colors} t={t} />
-      <Input
-        value={stage.name}
-        onChange={(e) => onNameChange(e.target.value)}
-        className="h-7 flex-1 border-transparent bg-transparent text-sm text-foreground focus:border-border"
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          {...attributes}
+          {...listeners}
+          className="cursor-grab touch-none text-muted-foreground hover:text-foreground active:cursor-grabbing"
+          aria-label={t("dragToReorder")}
+        >
+          <GripVertical className="h-4 w-4" />
+        </button>
+        <ColorSwatch value={stage.color} onChange={onColorChange} colors={colors} t={t} />
+        <Input
+          value={stage.name}
+          onChange={(e) => onNameChange(e.target.value)}
+          className="h-7 flex-1 border-transparent bg-transparent text-sm text-foreground focus:border-border"
+        />
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          onClick={onRemove}
+          className="text-muted-foreground hover:text-red-400"
+        >
+          <Trash2 className="h-3 w-3" />
+        </Button>
+      </div>
+      <Textarea
+        value={stage.auto_move_criteria ?? ""}
+        onChange={(e) => onCriteriaChange(e.target.value)}
+        rows={2}
+        aria-label={t("criteriaLabel")}
+        placeholder={t("criteriaPlaceholder")}
+        className="mt-2 min-h-0 border-border bg-background text-xs text-foreground"
       />
-      <Button
-        variant="ghost"
-        size="icon-xs"
-        onClick={onRemove}
-        className="text-muted-foreground hover:text-red-400"
-      >
-        <Trash2 className="h-3 w-3" />
-      </Button>
     </div>
   );
 }

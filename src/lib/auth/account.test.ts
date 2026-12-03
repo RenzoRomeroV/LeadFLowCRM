@@ -66,12 +66,20 @@ vi.mock("@/lib/supabase/server", () => ({
   createClient: () => createClient(),
 }));
 
+const mockCookieStore = { get: vi.fn() };
+vi.mock("next/headers", () => ({
+  cookies: () => Promise.resolve(mockCookieStore),
+}));
+
 const { getCurrentAccount, UnauthorizedError, ForbiddenError } = await import(
   "./account"
 );
+const { buildMfaCookieToken, MFA_COOKIE_NAME } = await import("./mfa-cookie");
 
 afterEach(() => {
   vi.clearAllMocks();
+  mockCookieStore.get.mockReset();
+  mockCookieStore.get.mockReturnValue(undefined);
 });
 
 describe("getCurrentAccount", () => {
@@ -172,5 +180,232 @@ describe("getCurrentAccount", () => {
     await expect(getCurrentAccount()).rejects.toThrow(
       "Profile is not linked to an account",
     );
+  });
+
+  it("exposes leads_web_user_id as account.leadsWebUserId (RQ2026-1004)", async () => {
+    const { client } = makeClient({
+      user: { id: "user-1" },
+      byTable: {
+        profiles: {
+          data: { account_id: "acct-1", account_role: "owner" },
+          error: null,
+        },
+        accounts: {
+          data: { id: "acct-1", name: "Acme", leads_web_user_id: "user-9" },
+          error: null,
+        },
+      },
+    });
+    createClient.mockReturnValue(client);
+
+    const ctx = await getCurrentAccount();
+
+    expect(ctx.account.leadsWebUserId).toBe("user-9");
+  });
+
+  it("defaults leadsWebUserId to null when unset", async () => {
+    const { client } = makeClient({
+      user: { id: "user-1" },
+      byTable: {
+        profiles: {
+          data: { account_id: "acct-1", account_role: "owner" },
+          error: null,
+        },
+        accounts: {
+          data: { id: "acct-1", name: "Acme", leads_web_user_id: null },
+          error: null,
+        },
+      },
+    });
+    createClient.mockReturnValue(client);
+
+    const ctx = await getCurrentAccount();
+
+    expect(ctx.account.leadsWebUserId).toBeNull();
+  });
+
+  it("rejects a suspended account (RQ2026-1003)", async () => {
+    const { client } = makeClient({
+      user: { id: "user-1" },
+      byTable: {
+        profiles: {
+          data: { account_id: "acct-1", account_role: "owner" },
+          error: null,
+        },
+        accounts: {
+          data: {
+            id: "acct-1",
+            name: "Acme",
+            leads_web_user_id: null,
+            suspended_at: "2026-01-01T00:00:00.000Z",
+            deleted_at: null,
+          },
+          error: null,
+        },
+      },
+    });
+    createClient.mockReturnValue(client);
+
+    await expect(getCurrentAccount()).rejects.toBeInstanceOf(ForbiddenError);
+  });
+
+  it("rejects a soft-deleted account (RQ2026-1003)", async () => {
+    const { client } = makeClient({
+      user: { id: "user-1" },
+      byTable: {
+        profiles: {
+          data: { account_id: "acct-1", account_role: "owner" },
+          error: null,
+        },
+        accounts: {
+          data: {
+            id: "acct-1",
+            name: "Acme",
+            leads_web_user_id: null,
+            suspended_at: null,
+            deleted_at: "2026-01-01T00:00:00.000Z",
+          },
+          error: null,
+        },
+      },
+    });
+    createClient.mockReturnValue(client);
+
+    await expect(getCurrentAccount()).rejects.toBeInstanceOf(ForbiddenError);
+  });
+
+  it("resolves normally when suspended_at/deleted_at are both null", async () => {
+    const { client } = makeClient({
+      user: { id: "user-1" },
+      byTable: {
+        profiles: {
+          data: { account_id: "acct-1", account_role: "owner" },
+          error: null,
+        },
+        accounts: {
+          data: {
+            id: "acct-1",
+            name: "Acme",
+            leads_web_user_id: null,
+            suspended_at: null,
+            deleted_at: null,
+          },
+          error: null,
+        },
+      },
+    });
+    createClient.mockReturnValue(client);
+
+    await expect(getCurrentAccount()).resolves.toMatchObject({ accountId: "acct-1" });
+  });
+
+  it("rejects an mfa_required account with no mfa cookie (RQ2026-1003 Fase E)", async () => {
+    const { client } = makeClient({
+      user: { id: "user-1" },
+      byTable: {
+        profiles: {
+          data: { account_id: "acct-1", account_role: "owner" },
+          error: null,
+        },
+        accounts: {
+          data: {
+            id: "acct-1",
+            name: "Acme",
+            leads_web_user_id: null,
+            suspended_at: null,
+            deleted_at: null,
+            mfa_required: true,
+          },
+          error: null,
+        },
+      },
+    });
+    createClient.mockReturnValue(client);
+    mockCookieStore.get.mockReturnValue(undefined);
+
+    await expect(getCurrentAccount()).rejects.toBeInstanceOf(ForbiddenError);
+  });
+
+  it("resolves when mfa_required is true and a valid mfa cookie is present", async () => {
+    const { client } = makeClient({
+      user: { id: "user-1" },
+      byTable: {
+        profiles: {
+          data: { account_id: "acct-1", account_role: "owner" },
+          error: null,
+        },
+        accounts: {
+          data: {
+            id: "acct-1",
+            name: "Acme",
+            leads_web_user_id: null,
+            suspended_at: null,
+            deleted_at: null,
+            mfa_required: true,
+          },
+          error: null,
+        },
+      },
+    });
+    createClient.mockReturnValue(client);
+    const token = buildMfaCookieToken("user-1", Math.floor(Date.now() / 1000), process.env.ENCRYPTION_KEY!);
+    mockCookieStore.get.mockReturnValue({ name: MFA_COOKIE_NAME, value: token });
+
+    await expect(getCurrentAccount()).resolves.toMatchObject({ accountId: "acct-1" });
+  });
+
+  it("rejects a cookie that was signed for a different user", async () => {
+    const { client } = makeClient({
+      user: { id: "user-1" },
+      byTable: {
+        profiles: {
+          data: { account_id: "acct-1", account_role: "owner" },
+          error: null,
+        },
+        accounts: {
+          data: {
+            id: "acct-1",
+            name: "Acme",
+            leads_web_user_id: null,
+            suspended_at: null,
+            deleted_at: null,
+            mfa_required: true,
+          },
+          error: null,
+        },
+      },
+    });
+    createClient.mockReturnValue(client);
+    const token = buildMfaCookieToken("someone-else", Math.floor(Date.now() / 1000), process.env.ENCRYPTION_KEY!);
+    mockCookieStore.get.mockReturnValue({ name: MFA_COOKIE_NAME, value: token });
+
+    await expect(getCurrentAccount()).rejects.toBeInstanceOf(ForbiddenError);
+  });
+
+  it("resolves normally regardless of cookie when mfa_required is false", async () => {
+    const { client } = makeClient({
+      user: { id: "user-1" },
+      byTable: {
+        profiles: {
+          data: { account_id: "acct-1", account_role: "owner" },
+          error: null,
+        },
+        accounts: {
+          data: {
+            id: "acct-1",
+            name: "Acme",
+            leads_web_user_id: null,
+            suspended_at: null,
+            deleted_at: null,
+            mfa_required: false,
+          },
+          error: null,
+        },
+      },
+    });
+    createClient.mockReturnValue(client);
+    mockCookieStore.get.mockReturnValue(undefined);
+
+    await expect(getCurrentAccount()).resolves.toMatchObject({ accountId: "acct-1" });
   });
 });

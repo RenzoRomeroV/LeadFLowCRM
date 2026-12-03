@@ -32,24 +32,15 @@ import {
   rateLimitResponse,
   RATE_LIMITS,
 } from "@/lib/rate-limit";
+import { getT } from "@/lib/i18n/translate";
+import { getBaseUrl } from "@/lib/base-url";
 
-// Resolve the base URL we publish invite links under.
-//
-// Resolution order, first match wins:
-//
-//   1. `NEXT_PUBLIC_SITE_URL` — admin's explicit config. Trumps
-//      everything; if you set this, that's where links point.
-//   2. `X-Forwarded-Host` (+ `X-Forwarded-Proto`) — set by every
-//      reverse proxy in front of the app: Hostinger Managed
-//      Node.js, Vercel, Cloudflare, nginx. This is what makes
-//      invite links Just Work in production without forcing the
-//      operator to set an env var.
-//   3. `Host` header + the protocol the request arrived on —
-//      bare deployments without a proxy.
-//   4. Last-resort marketing-site fallback. Only hit if the
-//      request has no Host header at all, which is essentially
-//      impossible from a real browser. Logs a warning so the
-//      operator can spot the misconfig.
+const t = getT("Api");
+
+// Resolve the base URL we publish invite links under — see
+// `src/lib/base-url.ts` for the full resolution order and the
+// `ALLOWED_INVITE_HOSTS` defense-in-depth note (extracted there so
+// `api/social/connect` and `api/social/callback` can reuse it too).
 //
 // Defense-in-depth: `ALLOWED_INVITE_HOSTS`
 //
@@ -73,66 +64,6 @@ import {
 // set `NEXT_PUBLIC_SITE_URL` got invite links pointing at the
 // marketing site, which 404s on `/join/<token>`. This resolution
 // chain removes the foot-gun.
-function parseAllowedHosts(): readonly string[] | null {
-  const raw = process.env.ALLOWED_INVITE_HOSTS?.trim();
-  if (!raw) return null;
-  const list = raw
-    .split(",")
-    .map((h) => h.trim().toLowerCase())
-    .filter(Boolean);
-  return list.length > 0 ? list : null;
-}
-
-function isHostAllowed(
-  hostname: string,
-  allowList: readonly string[] | null,
-): boolean {
-  if (!allowList) return true; // No allow-list → permissive (legacy behavior).
-  return allowList.includes(hostname.toLowerCase());
-}
-
-function getBaseUrl(request: Request): string {
-  const explicit = process.env.NEXT_PUBLIC_SITE_URL?.trim();
-  if (explicit) return explicit.replace(/\/+$/, "");
-
-  const allowList = parseAllowedHosts();
-  const forwardedHost = request.headers
-    .get("x-forwarded-host")
-    ?.split(",")[0]
-    ?.trim();
-  const forwardedProto = request.headers
-    .get("x-forwarded-proto")
-    ?.split(",")[0]
-    ?.trim();
-  if (forwardedHost && isHostAllowed(forwardedHost, allowList)) {
-    return `${forwardedProto || "https"}://${forwardedHost}`;
-  }
-
-  const host = request.headers.get("host")?.trim();
-  if (host && isHostAllowed(host, allowList)) {
-    // The protocol on `request.url` is whatever the framework saw —
-    // reliable for bare deployments where no proxy is rewriting it.
-    const reqProto = new URL(request.url).protocol.replace(":", "");
-    return `${reqProto}://${host}`;
-  }
-
-  // We fall through here when EITHER no Host header was present at
-  // all (essentially impossible from a real browser) OR an
-  // ALLOWED_INVITE_HOSTS list was set and neither candidate matched
-  // it. The warning is the operator's signal that someone is
-  // probing the API with a spoofed Host header.
-  if (allowList && (forwardedHost || host)) {
-    console.warn(
-      "[POST /api/account/invitations] rejected non-allow-listed host:",
-      { forwardedHost, host, allowList },
-    );
-  } else {
-    console.warn(
-      "[POST /api/account/invitations] could not derive base URL from request; falling back to marketing domain",
-    );
-  }
-  return "https://wacrm.tech";
-}
 
 const MAX_LABEL_LEN = 80;
 
@@ -153,7 +84,7 @@ export async function GET() {
     if (error) {
       console.error("[GET /api/account/invitations] fetch error:", error);
       return NextResponse.json(
-        { error: "Failed to load invitations" },
+        { error: t('account.invitations.loadFailed') },
         { status: 500 },
       );
     }
@@ -188,7 +119,7 @@ export async function POST(request: Request) {
       // here gives a clearer 400 than the eventual constraint
       // violation surfaced as a 500.
       return NextResponse.json(
-        { error: "'role' must be one of admin, agent, viewer" },
+        { error: t('account.invitations.roleInvalid') },
         { status: 400 },
       );
     }
@@ -207,7 +138,7 @@ export async function POST(request: Request) {
       const trimmed = body.label.trim();
       if (trimmed.length > MAX_LABEL_LEN) {
         return NextResponse.json(
-          { error: `Label must be ${MAX_LABEL_LEN} characters or fewer` },
+          { error: t('account.invitations.labelTooLong', { max: MAX_LABEL_LEN }) },
           { status: 400 },
         );
       }
@@ -232,7 +163,7 @@ export async function POST(request: Request) {
     if (error || !data) {
       console.error("[POST /api/account/invitations] insert error:", error);
       return NextResponse.json(
-        { error: "Failed to create invitation" },
+        { error: t('account.invitations.createFailed') },
         { status: 500 },
       );
     }

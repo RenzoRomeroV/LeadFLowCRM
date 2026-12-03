@@ -10,6 +10,8 @@
  * nothing is known.
  */
 
+import { getT } from "@/lib/i18n/translate";
+
 /** App-wide fallback when no account/deal currency is available. */
 export const DEFAULT_CURRENCY = "USD";
 
@@ -22,27 +24,30 @@ export interface CurrencyOption {
   symbol: string;
 }
 
+const t = getT("Currency");
+
 /**
  * The currencies offered in pickers. Codes must be valid ISO-4217 so
  * `Intl.NumberFormat` renders the right symbol/grouping. Extend this
  * list to offer more — nothing else needs to change.
  */
 export const CURRENCIES: CurrencyOption[] = [
-  { code: "USD", label: "US Dollar", symbol: "$" },
-  { code: "EUR", label: "Euro", symbol: "€" },
-  { code: "GBP", label: "British Pound", symbol: "£" },
-  { code: "INR", label: "Indian Rupee", symbol: "₹" },
-  { code: "AUD", label: "Australian Dollar", symbol: "A$" },
-  { code: "CAD", label: "Canadian Dollar", symbol: "C$" },
-  { code: "BRL", label: "Brazilian Real", symbol: "R$" },
-  { code: "JPY", label: "Japanese Yen", symbol: "¥" },
-  { code: "CNY", label: "Chinese Yuan", symbol: "¥" },
-  { code: "AED", label: "UAE Dirham", symbol: "د.إ" },
-  { code: "ZAR", label: "South African Rand", symbol: "R" },
-  { code: "NGN", label: "Nigerian Naira", symbol: "₦" },
-  { code: "SGD", label: "Singapore Dollar", symbol: "S$" },
-  { code: "MXN", label: "Mexican Peso", symbol: "$" },
-  { code: "PEN", label: "Peruvian Sol", symbol: "S/" },
+  { code: "USD", label: t("USD"), symbol: "$" },
+  { code: "EUR", label: t("EUR"), symbol: "€" },
+  { code: "GBP", label: t("GBP"), symbol: "£" },
+  { code: "INR", label: t("INR"), symbol: "₹" },
+  { code: "AUD", label: t("AUD"), symbol: "A$" },
+  { code: "CAD", label: t("CAD"), symbol: "C$" },
+  { code: "BRL", label: t("BRL"), symbol: "R$" },
+  { code: "JPY", label: t("JPY"), symbol: "¥" },
+  { code: "CNY", label: t("CNY"), symbol: "¥" },
+  { code: "AED", label: t("AED"), symbol: "د.إ" },
+  { code: "ZAR", label: t("ZAR"), symbol: "R" },
+  { code: "NGN", label: t("NGN"), symbol: "₦" },
+  { code: "SGD", label: t("SGD"), symbol: "S$" },
+  { code: "MXN", label: t("MXN"), symbol: "$" },
+  { code: "COP", label: t("COP"), symbol: "$" },
+  { code: "PEN", label: t("PEN"), symbol: "S/" },
 ];
 
 /**
@@ -76,6 +81,34 @@ export function formatCurrency(
     // value is still legible instead of throwing.
     return `${code} ${new Intl.NumberFormat(undefined, {
       maximumFractionDigits: 0,
+    }).format(amount)}`;
+  }
+}
+
+/**
+ * Currency with cents, for a per-unit price (a product's catalog price,
+ * not a deal/pipeline total) — `formatCurrency` is whole-number BY
+ * DESIGN for aggregated totals, so it is the wrong formatter here: a
+ * product saved at 19.99 must not display as "20". Same invalid-code
+ * safety net as `formatCurrency`.
+ */
+export function formatCurrencyPrecise(
+  value: number,
+  currency: string = DEFAULT_CURRENCY,
+): string {
+  const code = (currency || DEFAULT_CURRENCY).trim();
+  const amount = Number(value) || 0;
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: "currency",
+      currency: code,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(amount);
+  } catch {
+    return `${code} ${new Intl.NumberFormat(undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
     }).format(amount)}`;
   }
 }

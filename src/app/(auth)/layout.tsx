@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
+import { AuthShell } from "@/components/auth/auth-shell";
 
 // Shared metadata for auth pages (login / signup / forgot-password).
 // None of these should be indexed — they'd compete with the marketing
@@ -19,6 +20,9 @@ export const metadata: Metadata = {
   },
 };
 
+// Every auth screen (login, signup-by-invitation, forgot/reset password,
+// MFA) shares the LeadFlow frame: team photo on the left, light form panel
+// on the right. Pages render only their form content.
 export default function AuthLayout({ children }: { children: ReactNode }) {
-  return children;
+  return <AuthShell>{children}</AuthShell>;
 }

@@ -14,6 +14,8 @@ const eslintConfig = defineConfig([
     "next-env.d.ts",
     // Vendored minified opus-recorder encoder worker (served statically).
     "public/opus/**",
+    // Marketing landing: separate repo checked out here, its own lint config.
+    "Landing-Leadflow/**",
   ]),
 ]);
 

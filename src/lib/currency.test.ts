@@ -3,6 +3,7 @@ import {
   CURRENCIES,
   DEFAULT_CURRENCY,
   formatCurrency,
+  formatCurrencyPrecise,
   formatCurrencyShort,
 } from "./currency";
 
@@ -47,6 +48,22 @@ describe("formatCurrency", () => {
   });
 });
 
+describe("formatCurrencyPrecise", () => {
+  it("keeps cents, unlike formatCurrency's whole-number rounding", () => {
+    const out = formatCurrencyPrecise(19.99, "USD");
+    expect(out).toContain("19.99");
+  });
+
+  it("never throws on a structurally invalid code", () => {
+    expect(() => formatCurrencyPrecise(19.99, "ZZZ")).not.toThrow();
+    expect(formatCurrencyPrecise(19.99, "ZZZ")).toContain("19.99");
+  });
+
+  it("defaults to USD when no currency is given", () => {
+    expect(formatCurrencyPrecise(10)).toBe(formatCurrencyPrecise(10, DEFAULT_CURRENCY));
+  });
+});
+
 describe("formatCurrencyShort", () => {
   it("abbreviates millions and thousands with the currency symbol", () => {
     expect(formatCurrencyShort(2_500_000, "USD")).toBe("$2.5M");
@@ -57,6 +74,10 @@ describe("formatCurrencyShort", () => {
   it("uses the matching symbol for non-USD currencies", () => {
     expect(formatCurrencyShort(1_000, "EUR")).toBe("€1.0k");
     expect(formatCurrencyShort(1_000, "INR")).toBe("₹1.0k");
+  });
+
+  it("offers Peruvian Sol (PEN) with the S/ symbol", () => {
+    expect(CURRENCIES.some((c) => c.code === "PEN" && c.symbol === "S/")).toBe(true);
   });
 
   it("falls back to the code prefix for unknown currencies (no throw)", () => {

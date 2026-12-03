@@ -2,7 +2,11 @@
 
 import { useState, useEffect, useRef, useCallback } from "react";
 import { createClient } from "@/lib/supabase/client";
-import type { Pipeline, PipelineStage, Deal } from "@/types";
+import type { Pipeline, PipelineStage, Deal, DealStageEvent } from "@/types";
+import { DEAL_BOARD_SELECT, normalizeDeals } from "@/lib/pipelines/deal-card-view";
+import { usePipelineRealtime } from "@/hooks/use-pipeline-realtime";
+import { latestEventByDeal } from "@/lib/pipelines/stage-events";
+import { fetchAllInChunks } from "@/lib/supabase/paged-query";
 import { PipelineBoard } from "@/components/pipelines/pipeline-board";
 import { PipelineSettings } from "@/components/pipelines/pipeline-settings";
 import { DealForm } from "@/components/pipelines/deal-form";
@@ -30,23 +34,16 @@ import { useCan } from "@/hooks/use-can";
 import { useAuth } from "@/hooks/use-auth";
 import { GatedButton } from "@/components/ui/gated-button";
 import { useTranslations } from "next-intl";
+import { DEFAULT_PIPELINE_STAGES as SPEC_DEFAULT_STAGES } from "@/lib/pipelines/default-stages";
 
 // Pipeline creation is admin-class (settings-tier write under
 // the new RLS); deal creation is operational and only requires
 // agent+. The two CTAs gate on different `useCan` capabilities,
 // not on different copy.
 
-// Spec-defined seed — name and color per the product spec.
-const SPEC_DEFAULT_STAGES = [
-  { name: "New Lead", color: "#3b82f6", position: 0 }, // blue
-  { name: "Qualified", color: "#eab308", position: 1 }, // yellow
-  { name: "Proposal Sent", color: "#f97316", position: 2 }, // orange
-  { name: "Negotiation", color: "#8b5cf6", position: 3 }, // purple
-  { name: "Won", color: "#22c55e", position: 4 }, // green
-];
-
 export default function PipelinesPage() {
   const t = useTranslations("Pipelines.page");
+  const tGate = useTranslations("GatedButton");
   const supabase = createClient();
   const canEditSettings = useCan("edit-settings");
   const canCreateDeals = useCan("send-messages");
@@ -56,6 +53,9 @@ export default function PipelinesPage() {
   const [selectedPipelineId, setSelectedPipelineId] = useState<string>("");
   const [stages, setStages] = useState<PipelineStage[]>([]);
   const [deals, setDeals] = useState<Deal[]>([]);
+  const [lastEvents, setLastEvents] = useState<Map<string, DealStageEvent>>(
+    new Map(),
+  );
   const [loading, setLoading] = useState(true);
 
   // Dialog / sheet state
@@ -101,10 +101,36 @@ export default function PipelinesPage() {
     async (pipelineId: string) => {
       const { data } = await supabase
         .from("deals")
-        .select("*, contact:contacts(*), assignee:profiles!deals_assigned_to_fkey(*)")
+        .select(DEAL_BOARD_SELECT)
         .eq("pipeline_id", pipelineId)
         .order("created_at", { ascending: false });
-      return (data ?? []) as Deal[];
+      // Flatten contact tags so each card can show them.
+      return normalizeDeals((data ?? []) as Parameters<typeof normalizeDeals>[0]);
+    },
+    [supabase],
+  );
+
+  const loadLastEvents = useCallback(
+    async (dealIds: string[]) => {
+      if (dealIds.length === 0) return new Map<string, DealStageEvent>();
+      // Chunked IN (URL length) + paginated (row cap): a big pipeline would
+      // otherwise hit "URI Too Long" or silently truncate the latest events.
+      let rows: DealStageEvent[] = [];
+      try {
+        rows = await fetchAllInChunks<DealStageEvent, string>(
+          dealIds,
+          (ids, from, to) =>
+            supabase
+              .from("deal_stage_events")
+              .select("*")
+              .in("deal_id", ids)
+              .order("created_at", { ascending: false })
+              .range(from, to),
+        );
+      } catch (err) {
+        console.error("[pipeline-auto-move] failed to load last events:", err);
+      }
+      return latestEventByDeal(rows);
     },
     [supabase],
   );
@@ -120,7 +146,7 @@ export default function PipelinesPage() {
 
     const { data: pipeline, error } = await supabase
       .from("pipelines")
-      .insert({ user_id: user.id, account_id: accountId, name: "Sales Pipeline" })
+      .insert({ user_id: user.id, account_id: accountId, name: t("defaultPipelineName") })
       .select()
       .single();
 
@@ -131,14 +157,14 @@ export default function PipelinesPage() {
 
     const stagesPayload = SPEC_DEFAULT_STAGES.map((s) => ({
       pipeline_id: pipeline.id,
-      name: s.name,
+      name: t(`defaultStages.${s.nameKey}`),
       color: s.color,
       position: s.position,
     }));
     await supabase.from("pipeline_stages").insert(stagesPayload);
 
     return pipeline as Pipeline;
-  }, [supabase, accountId]);
+  }, [supabase, accountId, t]);
 
   // Initial load + seed-if-empty
   useEffect(() => {
@@ -147,7 +173,7 @@ export default function PipelinesPage() {
       setLoading(true);
       let list = await loadPipelines();
 
-      if (list.length === 0 && !seedAttempted.current) {
+      if (list.length === 0 && accountId && !seedAttempted.current) {
         seedAttempted.current = true;
         const seeded = await seedDefaultPipeline();
         if (seeded) list = await loadPipelines();
@@ -167,7 +193,7 @@ export default function PipelinesPage() {
     return () => {
       cancelled = true;
     };
-  }, [loadPipelines, seedDefaultPipeline]);
+  }, [loadPipelines, seedDefaultPipeline, accountId]);
 
   // Load stages + deals whenever selected pipeline changes.
   // Clearing on no-selection is a legitimate sync with URL/prop
@@ -179,6 +205,8 @@ export default function PipelinesPage() {
       setStages([]);
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setDeals([]);
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setLastEvents(new Map());
       return;
     }
     let cancelled = false;
@@ -187,14 +215,16 @@ export default function PipelinesPage() {
         loadStages(selectedPipelineId),
         loadDeals(selectedPipelineId),
       ]);
+      const ev = await loadLastEvents(d.map((x) => x.id));
       if (cancelled) return;
       setStages(s);
       setDeals(d);
+      setLastEvents(ev);
     })();
     return () => {
       cancelled = true;
     };
-  }, [selectedPipelineId, loadStages, loadDeals]);
+  }, [selectedPipelineId, loadStages, loadDeals, loadLastEvents]);
 
   const refreshPipelines = useCallback(async () => {
     const list = await loadPipelines();
@@ -211,15 +241,31 @@ export default function PipelinesPage() {
 
   const refreshDeals = useCallback(async () => {
     if (!selectedPipelineId) return;
-    setDeals(await loadDeals(selectedPipelineId));
-  }, [loadDeals, selectedPipelineId]);
+    const d = await loadDeals(selectedPipelineId);
+    const ev = await loadLastEvents(d.map((x) => x.id));
+    setDeals(d);
+    setLastEvents(ev);
+  }, [loadDeals, loadLastEvents, selectedPipelineId]);
+
+  // Live board: the bot creating/moving a deal, or a teammate's drag,
+  // reloads the cards without pressing F5.
+  usePipelineRealtime(selectedPipelineId, refreshDeals);
 
   const handleDealMoved = useCallback(
     async (dealId: string, newStageId: string) => {
       // Optimistic update — board already animated; just persist.
       setDeals((prev) =>
-        prev.map((d) => (d.id === dealId ? { ...d, stage_id: newStageId } : d)),
+        prev.map((d) =>
+          d.id === dealId ? { ...d, stage_id: newStageId, ai_stage_locked: true } : d,
+        ),
       );
+      // A human move locks the deal against the bot (DB trigger); mirror it
+      // locally so the 🤖 badge and bot reason disappear immediately.
+      setLastEvents((prev) => {
+        const next = new Map(prev);
+        next.delete(dealId);
+        return next;
+      });
       const { error } = await supabase
         .from("deals")
         .update({ stage_id: newStageId })
@@ -281,7 +327,7 @@ export default function PipelinesPage() {
 
     const stagesPayload = SPEC_DEFAULT_STAGES.map((s) => ({
       pipeline_id: pipeline.id,
-      name: s.name,
+      name: t(`defaultStages.${s.nameKey}`),
       color: s.color,
       position: s.position,
     }));
@@ -370,7 +416,7 @@ export default function PipelinesPage() {
           <GatedButton
             variant="outline"
             canAct={canEditSettings}
-            gateReason="create pipelines"
+            gateReason={tGate("reasons.createPipelines")}
             onClick={() => setNewPipelineOpen(true)}
             className="border-border bg-card text-foreground hover:bg-muted"
           >
@@ -379,7 +425,7 @@ export default function PipelinesPage() {
           </GatedButton>
           <GatedButton
             canAct={canCreateDeals}
-            gateReason="create deals"
+            gateReason={tGate("reasons.createDeals")}
             disabled={!selectedPipelineId || stages.length === 0}
             onClick={() => handleAddDeal()}
             className="bg-primary text-primary-foreground hover:bg-primary/90"
@@ -402,7 +448,7 @@ export default function PipelinesPage() {
           </p>
           <GatedButton
             canAct={canEditSettings}
-            gateReason="create pipelines"
+            gateReason={tGate("reasons.createPipelines")}
             onClick={() => setNewPipelineOpen(true)}
             className="mt-4 bg-primary text-primary-foreground hover:bg-primary/90"
           >
@@ -419,6 +465,7 @@ export default function PipelinesPage() {
             onDealMoved={handleDealMoved}
             onAddDeal={handleAddDeal}
             onEditDeal={handleEditDeal}
+            lastEvents={lastEvents}
           />
         </>
       )}

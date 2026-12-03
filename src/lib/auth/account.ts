@@ -26,10 +26,15 @@
 // ============================================================
 
 import { NextResponse } from "next/server";
+import { cookies } from "next/headers";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { createClient } from "@/lib/supabase/server";
 import { hasMinRole, isAccountRole, type AccountRole } from "./roles";
+import { MFA_COOKIE_NAME, verifyMfaCookieToken } from "./mfa-cookie";
+import { getT } from "@/lib/i18n/translate";
+
+const t = getT("LibErrors.auth");
 
 // ------------------------------------------------------------
 // Errors
@@ -40,7 +45,7 @@ import { hasMinRole, isAccountRole, type AccountRole } from "./roles";
 
 export class UnauthorizedError extends Error {
   readonly status = 401 as const;
-  constructor(message = "Unauthorized") {
+  constructor(message = t("unauthorized")) {
     super(message);
     this.name = "UnauthorizedError";
   }
@@ -48,7 +53,7 @@ export class UnauthorizedError extends Error {
 
 export class ForbiddenError extends Error {
   readonly status = 403 as const;
-  constructor(message = "Forbidden") {
+  constructor(message = t("forbidden")) {
     super(message);
     this.name = "ForbiddenError";
   }
@@ -71,7 +76,7 @@ export function toErrorResponse(err: unknown): NextResponse {
     return NextResponse.json({ error: err.message }, { status: err.status });
   }
   console.error("[toErrorResponse] uncategorized error:", err);
-  return NextResponse.json({ error: "Internal server error" }, { status: 500 });
+  return NextResponse.json({ error: t("internal") }, { status: 500 });
 }
 
 // ------------------------------------------------------------
@@ -88,7 +93,14 @@ export interface AccountContext {
   /** Caller's role within their account. */
   role: AccountRole;
   /** Lightweight account meta — id + name. */
-  account: { id: string; name: string };
+  account: {
+    id: string;
+    name: string;
+    /** The one member allowed to see the Leads Web module
+     *  (RQ2026-1004) — null means nobody can see it yet. Not role-based,
+     *  checked in addition to the normal role gate. */
+    leadsWebUserId: string | null;
+  };
 }
 
 /**
@@ -122,13 +134,13 @@ export async function getCurrentAccount(): Promise<AccountContext> {
 
   if (error) {
     console.error("[getCurrentAccount] profile fetch error:", error);
-    throw new ForbiddenError("Could not load account context");
+    throw new ForbiddenError(t("loadContext"));
   }
   if (!data || !data.account_id || !data.account_role) {
     // Pre-migration profile, or a manual insert that skipped the
     // signup trigger. The user is authenticated but the app has
     // no way to scope their queries — treat as forbidden.
-    throw new ForbiddenError("Profile is not linked to an account");
+    throw new ForbiddenError(t("notLinked"));
   }
   if (!isAccountRole(data.account_role)) {
     // The DB enum should make this impossible, but a future
@@ -149,18 +161,42 @@ export async function getCurrentAccount(): Promise<AccountContext> {
   // RLS, so it stays robust against cache staleness and older schemas.
   const { data: account, error: accountErr } = await supabase
     .from("accounts")
-    .select("id, name")
+    .select("id, name, leads_web_user_id, suspended_at, deleted_at, mfa_required")
     .eq("id", data.account_id)
     .maybeSingle();
 
   if (accountErr) {
     console.error("[getCurrentAccount] account fetch error:", accountErr);
-    throw new ForbiddenError("Could not load account context");
+    throw new ForbiddenError(t("loadContext"));
   }
   if (!account) {
     // account_id points at no readable account row — orphaned profile
     // or an RLS gap. Same "can't scope this user" outcome as above.
-    throw new ForbiddenError("Profile is not linked to an account");
+    throw new ForbiddenError(t("notLinked"));
+  }
+  // RQ2026-1003: a SuperAdmin-suspended or soft-deleted account can no
+  // longer do anything — checked here (every request that resolves an
+  // account context already does this round-trip) rather than in
+  // middleware, which has its own documented fragility history and
+  // does no DB lookup today.
+  if (account.suspended_at || account.deleted_at) {
+    throw new ForbiddenError(t("accountSuspended"));
+  }
+
+  // RQ2026-1003 Fase E: a SuperAdmin-flagged account requires every
+  // member to have completed MFA this session (TOTP verify or a
+  // recovery-code redemption — either sets the cookie below). This is
+  // the real server-side boundary; the client also proactively
+  // redirects to /mfa/enroll or /mfa/verify for a clean UX, but a
+  // direct API call with only a password-auth session is blocked here
+  // regardless of what the client does.
+  if (account.mfa_required) {
+    const cookieStore = await cookies();
+    const mfaCookie = cookieStore.get(MFA_COOKIE_NAME)?.value;
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (!verifyMfaCookieToken(mfaCookie, user.id, nowSeconds, process.env.ENCRYPTION_KEY!)) {
+      throw new ForbiddenError(t("mfaRequired"));
+    }
   }
 
   return {
@@ -168,7 +204,11 @@ export async function getCurrentAccount(): Promise<AccountContext> {
     userId: user.id,
     accountId: data.account_id,
     role: data.account_role,
-    account: { id: account.id, name: account.name },
+    account: {
+      id: account.id,
+      name: account.name,
+      leadsWebUserId: account.leads_web_user_id ?? null,
+    },
   };
 }
 
@@ -183,7 +223,7 @@ export async function requireRole(min: AccountRole): Promise<AccountContext> {
   const ctx = await getCurrentAccount();
   if (!hasMinRole(ctx.role, min)) {
     throw new ForbiddenError(
-      `This action requires the '${min}' role or higher`,
+      t("requiresRole", { min: t(`roleNames.${min}`) }),
     );
   }
   return ctx;

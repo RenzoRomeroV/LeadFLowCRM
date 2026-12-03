@@ -5,8 +5,14 @@ import { loadAiConfig } from '@/lib/ai/config'
 import { retrieveKnowledge } from '@/lib/ai/knowledge'
 import { generateReply } from '@/lib/ai/generate'
 import { buildSystemPrompt } from '@/lib/ai/defaults'
+import { productsPromptText } from '@/lib/payments/prompt'
+import { loadPaymentSettings } from '@/lib/payments/config'
+import { loadPriceSettings, shouldIncludeProducts } from '@/lib/prices/config'
 import { latestUserMessage } from '@/lib/ai/query'
 import { AiError, type ChatMessage } from '@/lib/ai/types'
+import { getT } from '@/lib/i18n/translate'
+
+const t = getT('Api')
 
 // Keep the tested transcript bounded, mirroring the live context window.
 const MAX_TURNS = 20
@@ -31,7 +37,7 @@ export async function POST(request: Request) {
     const body = await request.json().catch(() => null)
     const rawMessages = Array.isArray(body?.messages) ? body.messages : null
     if (!rawMessages) {
-      return NextResponse.json({ error: 'messages is required' }, { status: 400 })
+      return NextResponse.json({ error: t('ai.messagesRequired') }, { status: 400 })
     }
 
     const messages: ChatMessage[] = rawMessages
@@ -48,7 +54,7 @@ export async function POST(request: Request) {
 
     if (messages.length === 0) {
       return NextResponse.json(
-        { error: 'Send a message to test the agent.' },
+        { error: t('ai.sendMessageToTest') },
         { status: 400 },
       )
     }
@@ -57,7 +63,7 @@ export async function POST(request: Request) {
       requireActive: false,
     }).catch((err) => {
       console.error('[ai/playground] loadAiConfig error:', err)
-      throw new AiError('Stored API key could not be decrypted.', {
+      throw new AiError(t('ai.storedKeyUndecryptable'), {
         code: 'key_decrypt_failed',
         status: 400,
       })
@@ -65,7 +71,7 @@ export async function POST(request: Request) {
     if (!config) {
       return NextResponse.json(
         {
-          error: 'No agent configured yet. Add your provider key in Setup.',
+          error: t('ai.noAgentConfigured'),
           code: 'ai_not_configured',
         },
         { status: 400 },
@@ -78,24 +84,42 @@ export async function POST(request: Request) {
       config,
       latestUserMessage(messages),
     )
-    const { data: paymentMethods } = await supabase
-      .from('ai_payment_methods')
-      .select('type, bank_name, account_number, cci, holder_name')
-      .eq('account_id', accountId)
-
-    const { data: acct } = await supabase
-      .from('accounts')
-      .select('default_currency')
-      .eq('id', accountId)
-      .maybeSingle()
-
+    // Igual que el bot real: los productos entran con "usar Productos" o con Cobros activo.
+    let productsText: string | undefined
+    try {
+      const paymentSettings = await loadPaymentSettings(supabase, accountId)
+      const priceSettings = await loadPriceSettings(supabase, accountId)
+      if (shouldIncludeProducts(priceSettings, paymentSettings?.enabled === true)) {
+        let conflictNames: string[] = []
+        if (priceSettings?.verify_prices) {
+          const { data: conflicts } = await supabase
+            .from('price_conflicts')
+            .select('product_name')
+            .eq('account_id', accountId)
+            .eq('status', 'open')
+            .limit(50)
+          conflictNames = (conflicts ?? []).map((c: { product_name: string }) => c.product_name)
+        }
+        const { data: products } = await supabase
+          .from('products')
+          .select('name, price, currency, description')
+          .eq('account_id', accountId)
+          .eq('active', true)
+          .order('name', { ascending: true })
+          .limit(50)
+        productsText = productsPromptText(
+          (products ?? []).map((p) => ({ ...p, price: p.price == null ? null : Number(p.price) })),
+          conflictNames,
+        )
+      }
+    } catch (err) {
+      console.error('[payments] no se pudo cargar productos/cobros en el playground', err)
+    }
     const systemPrompt = buildSystemPrompt({
       userPrompt: config.systemPrompt,
       mode: 'auto_reply',
       knowledge,
-      config,
-      paymentMethods: paymentMethods || [],
-      currency: acct?.default_currency,
+      productsText,
     })
 
     const { text, handoff } = await generateReply({ config, systemPrompt, messages })

@@ -69,25 +69,27 @@ export async function middleware(request: NextRequest) {
     return withRefreshedCookies(NextResponse.redirect(url))
   }
 
-  // MFA Enforcement
-  if (user && user.user_metadata?.mfa_enabled === true) {
-    const mfaVerified = request.cookies.get('mfa_verified')?.value === 'true'
-    if (
-      !mfaVerified && 
-      !request.nextUrl.pathname.startsWith('/mfa') && 
-      !request.nextUrl.pathname.startsWith('/api/auth/mfa') &&
-      !request.nextUrl.pathname.startsWith('/login') &&
-      !request.nextUrl.pathname.startsWith('/_next')
-    ) {
-      const url = request.nextUrl.clone()
-      url.pathname = '/mfa'
-      url.search = ''
-      return withRefreshedCookies(NextResponse.redirect(url))
-    }
+  // No public signup: accounts are created by the SuperAdmin. /signup only
+  // serves invited teammates (`?invite=…`), who still need to set a password.
+  if (
+    !user &&
+    request.nextUrl.pathname === '/signup' &&
+    !request.nextUrl.searchParams.get('invite')
+  ) {
+    const url = request.nextUrl.clone()
+    url.pathname = '/login'
+    url.search = ''
+    return withRefreshedCookies(NextResponse.redirect(url))
   }
 
   // Protected pages - redirect to login if not authenticated
-  const protectedPaths = ['/dashboard', '/inbox', '/contacts', '/pipelines', '/broadcasts', '/automations', '/settings']
+  // Every top-level route under src/app/(dashboard)/ belongs here —
+  // middleware.test.ts reads that directory and fails on a missing one.
+  const protectedPaths = ['/dashboard', '/inbox', '/contacts', '/pipelines', '/broadcasts', '/automations', '/flows', '/agents', '/publicidad', '/prospeccion', '/calendario', '/leads-web', '/tracking-solmit', '/superadmin', '/notifications', '/primeros-pasos', '/settings', '/mfa']
+  // /superadmin/health is covered by the /superadmin prefix above.
+  // /mfa lives under the (auth) route group (RQ2026-1003 Fase E), not
+  // (dashboard), so it's outside the readdirSync self-check below —
+  // added here by hand.
   if (!user && protectedPaths.some(path => request.nextUrl.pathname.startsWith(path))) {
     const url = request.nextUrl.clone()
     url.pathname = '/login'
